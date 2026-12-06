@@ -12,14 +12,26 @@
   <script>
     // Run immediately before any render — set attribute on html for zero-latency OBS mode styling
     (function() {
+      var params = null;
+      try {
+        params = new URLSearchParams(window.location.search);
+      } catch (e) {}
       var isObs = window.location.search.indexOf('obs=true') !== -1 || window.location.search.indexOf('overlay=true') !== -1;
       if (isObs) {
         document.documentElement.setAttribute('data-obs-mode', '1');
       }
       try {
-        var branch = localStorage.getItem('dincox_studio_branch') || 'DinCox';
-        document.title = branch + (isObs ? ' (OBS Overlay)' : '') + ' - Shopee Live Studio & AI Streamer Generator';
-        var perfMode = localStorage.getItem('dincox_performance_mode') || 'standard';
+        var urlBranch = params ? params.get('brand') : null;
+        var branch = (isObs && urlBranch) ? urlBranch : (localStorage.getItem('dincox_studio_branch') || 'DinCox');
+        var urlPlatform = params ? params.get('platform') : null;
+        var platform = (isObs && (urlPlatform === 'tiktok' || urlPlatform === 'shopee'))
+          ? urlPlatform
+          : (localStorage.getItem('dincox_studio_platform') || 'shopee');
+        document.title = platform === 'tiktok'
+          ? (branch + (isObs ? ' (OBS Overlay)' : '') + ' - TikTok LIVE AI Studio')
+          : (branch + (isObs ? ' (OBS Overlay)' : '') + ' - Shopee Live Studio & AI Streamer Generator');
+        var urlPerf = params ? params.get('perf') : null;
+        var perfMode = (isObs && urlPerf) ? urlPerf : (localStorage.getItem('dincox_performance_mode') || 'standard');
         if (perfMode === 'eco') {
           document.documentElement.classList.add('eco-mode');
         } else if (perfMode === 'audio_only') {
@@ -354,6 +366,66 @@
                 <div id="elevenlabs-live-status" class="elevenlabs-status-badge status-idle">⚪ Đang dùng giọng đọc mặc định của trình duyệt</div>
               </div>
             </div>
+
+            <!-- Free AI Lip-Sync Video Generator Box (MuseTalk + edge-tts) -->
+            <div class="elevenlabs-box" id="lipsync-studio-box" style="margin-top: 8px; border-color: rgba(56, 189, 248, 0.35);">
+              <button id="toggle-lipsync-box" type="button" class="btn btn-ghost btn-block btn-xs" style="color: #38bdf8; font-weight: 700;">
+                <i data-lucide="sparkles"></i> 👄 Sinh Video Lip-Sync Theo Kịch Bản (Free 0đ)
+              </button>
+              <div id="lipsync-form" class="elevenlabs-form hidden">
+                <div class="form-group">
+                  <label for="lipsync-worker-url">AI Worker URL (Local GPU hoặc Google Colab T4 Free)</label>
+                  <div style="display: flex; gap: 6px;">
+                    <input type="text" id="lipsync-worker-url" class="input-field input-xs" value="http://localhost:8000" placeholder="http://localhost:8000 hoặc https://xxx.trycloudflare.com">
+                    <button id="btn-check-lipsync-worker" type="button" class="btn btn-xs btn-outline" title="Kiểm tra kết nối tới AI Lip-Sync Worker">
+                      🔌 Test
+                    </button>
+                  </div>
+                </div>
+                <div id="lipsync-worker-status" class="elevenlabs-status-badge status-idle" style="margin-bottom: 6px;">⚪ Chưa kết nối AI Worker (hỗ trợ Google Colab T4 miễn phí)</div>
+
+                <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-bottom: 6px;">
+                  <div class="form-group" style="margin-bottom: 0;">
+                    <label for="lipsync-voice-select">Giọng đọc Free (edge-tts)</label>
+                    <select id="lipsync-voice-select" class="input-field input-xs">
+                      <option value="vi-VN-HoaiMyNeural">Hoài My (Nữ - Miễn phí)</option>
+                      <option value="vi-VN-NamMinhNeural">Nam Minh (Nam - Miễn phí)</option>
+                    </select>
+                  </div>
+                  <div class="form-group" style="margin-bottom: 0;">
+                    <label for="lipsync-engine-select">Model Lip-Sync</label>
+                    <select id="lipsync-engine-select" class="input-field input-xs">
+                      <option value="auto">Tự động (Ưu tiên MuseTalk)</option>
+                      <option value="musetalk">MuseTalk v1.5 (Nét nhất)</option>
+                      <option value="wav2lip">Wav2Lip (Nhanh, nhẹ)</option>
+                      <option value="ffmpeg_loop">FFmpeg Test (Không cần GPU)</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div id="lipsync-product-cache-status" style="font-size: 11px; color: #cbd5e1; margin-bottom: 6px; padding: 5px 8px; border-radius: 6px; background: rgba(15, 23, 42, 0.7);">
+                  📦 Cache Lip-Sync sản phẩm này: <strong>0/4 giai đoạn</strong>
+                </div>
+
+                <div id="lipsync-gen-progress" class="hidden" style="font-size: 11px; color: #38bdf8; margin-bottom: 6px; padding: 6px 8px; border-radius: 6px; background: rgba(56, 189, 248, 0.12); border: 1px solid rgba(56, 189, 248, 0.3);">
+                  ⏳ Đang sinh video Lip-Sync...
+                </div>
+
+                <div style="display: flex; gap: 6px; flex-wrap: wrap;">
+                  <button id="btn-generate-lipsync-product" type="button" class="btn btn-xs btn-accent" style="flex: 1;">
+                    ⚡ Tạo Video Lip-Sync (SP Này)
+                  </button>
+                  <button id="btn-clear-lipsync-product" type="button" class="btn btn-xs btn-outline" style="color: var(--accent-red); border-color: rgba(248, 113, 113, 0.4);" title="Xóa toàn bộ clip Lip-Sync đã cache của sản phẩm này">
+                    🗑️ Xóa Cache
+                  </button>
+                </div>
+
+                <label class="toggle-label" style="margin-top: 6px;">
+                  <input type="checkbox" id="chk-use-lipsync-video" checked>
+                  <span>👄 Tự động phát Video Lip-Sync đã tạo khi chạy kịch bản</span>
+                </label>
+              </div>
+            </div>
           </div>
         </div>
       </section>
@@ -371,6 +443,7 @@
 
         <div class="canvas-container">
           <video id="native-stream-video" class="native-stream-video hidden" loop muted playsinline autoplay></video>
+          <video id="lipsync-stream-video" class="native-stream-video hidden" playsinline style="z-index: 1;"></video>
           <canvas id="shopee-canvas"></canvas>
         </div>
 

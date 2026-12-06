@@ -5,3 +5,6 @@ scratch
 *.log
 session.md
 HOW_TO_ADD_BRAND.md
+.venv/
+__pycache__/
+*.pyc

@@ -46,12 +46,96 @@ export class AIPresenterEngine {
     // Real MC Video Stream Support
     this.videoEl = null;
     this.nativeVideoEl = null;
+    this.lipSyncVideoEl = null;
+    this.isPlayingLipSync = false;
+    this._lipSyncEndCb = null;
     this.isVideoLoaded = false;
     this.useRealVideo = false;
     this.currentVideoSrc = null;
     this.audioOnlyMode = false;
 
     this.loadAvatar(presenterData.avatar);
+  }
+
+  attachLipSyncVideo(el) {
+    this.lipSyncVideoEl = el;
+    if (this.lipSyncVideoEl) {
+      this.lipSyncVideoEl.loop = false;
+      this.lipSyncVideoEl.muted = false;
+      this.lipSyncVideoEl.playsInline = true;
+      this.lipSyncVideoEl.classList.add('hidden');
+      this.lipSyncVideoEl.style.display = 'none';
+    }
+  }
+
+  playLipSyncClip(blobUrl, { onEnd = null, onError = null, audioHook = null } = {}) {
+    if (!blobUrl) return false;
+    this.stopLipSyncClip(false);
+
+    if (!this.lipSyncVideoEl) {
+      const vid = document.createElement('video');
+      vid.playsInline = true;
+      vid.loop = false;
+      vid.muted = false;
+      this.lipSyncVideoEl = vid;
+    }
+
+    const vid = this.lipSyncVideoEl;
+    if (typeof audioHook === 'function') {
+      try { audioHook(vid); } catch (e) {}
+    }
+
+    this._lipSyncEndCb = onEnd;
+    vid.loop = false;
+    vid.muted = false;
+    vid.onended = () => {
+      const cb = this._lipSyncEndCb;
+      this.stopLipSyncClip(false);
+      if (typeof cb === 'function') cb();
+    };
+    vid.onerror = (err) => {
+      console.warn("[AIPresenterEngine] Lip-sync clip error:", err);
+      this.stopLipSyncClip(false);
+      if (typeof onError === 'function') onError(err);
+    };
+    vid.oncanplay = () => {
+      this.isPlayingLipSync = true;
+      if (!this.audioOnlyMode && vid.parentElement) {
+        vid.classList.remove('hidden');
+        vid.style.display = 'block';
+      }
+      if (vid.paused) {
+        vid.play().catch((err) => {
+          console.warn("[AIPresenterEngine] Lip-sync video play failed:", err);
+          this.stopLipSyncClip(false);
+          if (typeof onError === 'function') onError(err);
+        });
+      }
+    };
+
+    vid.src = blobUrl;
+    vid.currentTime = 0;
+    vid.load();
+    return true;
+  }
+
+  stopLipSyncClip(triggerEnd = false) {
+    const cb = this._lipSyncEndCb;
+    this._lipSyncEndCb = null;
+    this.isPlayingLipSync = false;
+    if (this.lipSyncVideoEl) {
+      this.lipSyncVideoEl.onended = null;
+      this.lipSyncVideoEl.onerror = null;
+      this.lipSyncVideoEl.oncanplay = null;
+      try {
+        this.lipSyncVideoEl.pause();
+      } catch (e) {}
+      this.lipSyncVideoEl.classList.add('hidden');
+      this.lipSyncVideoEl.style.display = 'none';
+    }
+    if (triggerEnd && typeof cb === 'function') {
+      cb();
+    }
   }
 
   attachNativeVideo(el) {
@@ -267,8 +351,8 @@ export class AIPresenterEngine {
 
   update(lipVolume = 0) {
     // Ultra-Low CPU Optimization:
-    // When in Audio-Only Mode or real MC video is playing, bypass expensive 2D avatar math (lip volume, breathing, blinking, swaying)
-    if (this.audioOnlyMode || this.useRealVideo) {
+    // When in Audio-Only Mode, Lip-Sync clip, or real MC video is playing, bypass expensive 2D avatar math
+    if (this.audioOnlyMode || this.useRealVideo || this.isPlayingLipSync) {
       return;
     }
 
@@ -296,6 +380,21 @@ export class AIPresenterEngine {
   render(ctx, x, y, width, height, forceBlit = false) {
     // Ultra-Low CPU Mode: Audio Only (Do not render video background or 2D avatar at all!)
     if (this.audioOnlyMode) {
+      return;
+    }
+
+    // MODE C: Active AI Lip-Sync MP4 Clip for current speech stage
+    if (this.isPlayingLipSync && this.lipSyncVideoEl && this.lipSyncVideoEl.readyState >= 2) {
+      if (!forceBlit && this.lipSyncVideoEl.parentElement) {
+        return; // Zero-Copy DOM layer displays lip-sync video directly behind canvas
+      }
+      ctx.save();
+      try {
+        ctx.drawImage(this.lipSyncVideoEl, x, y, width, height);
+      } catch (err) {
+        console.warn("Could not draw lip-sync frame:", err);
+      }
+      ctx.restore();
       return;
     }
 

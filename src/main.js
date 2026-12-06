@@ -22,7 +22,8 @@ import {
   DEFAULT_PRESENTER_AVATARS,
   restoreCustomPresenterAvatars,
   getStudioBrandName,
-  setStudioBrandName
+  setStudioBrandName,
+  setStudioPlatformMode
 } from './data/dincoxCatalog.js';
 import { speechEngine, audioCacheDB } from './engine/speechSynthesizer.js';
 import { AIPresenterEngine } from './engine/aiPresenterEngine.js';
@@ -30,6 +31,7 @@ import { ShopeeCanvasRenderer } from './engine/canvasRenderer.js';
 import { VideoExporter } from './engine/videoExporter.js';
 import { ShopeeRtmpStreamer } from './engine/shopeeRtmpStreamer.js';
 import { verifyBrandAccess, validateStoredSession, isCurrentSessionAdmin, isCurrentSessionTiktokMode, signCatalogProductsForBrand, verifySignedCatalogJSON, shouldEnforceSignatureForBrand } from './data/brandAccessConfig.js';
+import { lipSyncClient, LipSyncClient } from './engine/lipSyncClient.js';
 
 // Application State
 let activeProduct = (DINCOX_PRODUCTS && DINCOX_PRODUCTS.length > 0) ? DINCOX_PRODUCTS[0] : null;
@@ -87,6 +89,15 @@ const videoCacheDB = (() => {
         const req = tx.objectStore(STORE).get(key);
         req.onsuccess = () => res(req.result || null);
         req.onerror = () => res(null);
+      });
+    },
+    async delete(key) {
+      const db = await _init();
+      return new Promise(res => {
+        const tx = db.transaction(STORE, 'readwrite');
+        tx.objectStore(STORE).delete(key);
+        tx.oncomplete = () => res(true);
+        tx.onerror = () => res(false);
       });
     }
   };
@@ -174,6 +185,17 @@ if (nativeStreamVideo) {
   presenterEngine.attachNativeVideo(nativeStreamVideo);
 }
 
+const lipsyncStreamVideo = document.getElementById('lipsync-stream-video');
+if (lipsyncStreamVideo) {
+  presenterEngine.attachLipSyncVideo(lipsyncStreamVideo);
+}
+lipSyncClient.setMetaStorageDriver(videoCacheDB);
+lipSyncClient.initMetaFromIndexedDB().then(() => {
+  if (typeof updateLipSyncCacheStatusUI === 'function') {
+    updateLipSyncCacheStatusUI();
+  }
+});
+
 canvasRenderer.setPresenterEngine(presenterEngine);
 if (activeProduct) {
   canvasRenderer.setProduct(activeProduct);
@@ -185,9 +207,12 @@ export function applyStudioBrand(brand) {
   setStudioBrandName(brandName);
 
   const isObs = window.location.search.includes('obs=true') || window.location.search.includes('overlay=true');
+  const isTiktok = canvasRenderer && typeof canvasRenderer.isTiktokMode === 'function' && canvasRenderer.isTiktokMode();
 
   // 1. Update Document Title
-  document.title = `${brandName}${isObs ? ' (OBS Overlay)' : ''} - Shopee Live Studio & AI Streamer Generator`;
+  document.title = isTiktok
+    ? `${brandName}${isObs ? ' (OBS Overlay)' : ''} - TikTok LIVE AI Studio`
+    : `${brandName}${isObs ? ' (OBS Overlay)' : ''} - Shopee Live Studio & AI Streamer Generator`;
 
   // 2. Update Header Brand Badge
   const brandBadge = document.getElementById('app-brand-badge');
@@ -257,15 +282,23 @@ export function applyStudioBrand(brand) {
   document.querySelector('.export-status-box')?.classList.toggle('hidden', isDincox2);
 }
 
+function isObsOverlayPage() {
+  return window.location.search.includes('obs=true') || window.location.search.includes('overlay=true');
+}
+
 // Platform Mode Switcher ('shopee' default | 'tiktok' exclusively via beanh2211tiktok)
-export function applyPlatformMode(mode, broadcast = true) {
+export function applyPlatformMode(mode, broadcast = true, persist = true) {
   const finalMode = mode === 'tiktok' ? 'tiktok' : 'shopee';
   const isTiktok = finalMode === 'tiktok';
 
-  try {
-    localStorage.setItem('dincox_studio_platform', finalMode);
-    sessionStorage.setItem('dincox_studio_platform', finalMode);
-  } catch (e) {}
+  setStudioPlatformMode(finalMode);
+
+  if (persist) {
+    try {
+      localStorage.setItem('dincox_studio_platform', finalMode);
+      sessionStorage.setItem('dincox_studio_platform', finalMode);
+    } catch (e) {}
+  }
 
   if (canvasRenderer && typeof canvasRenderer.setPlatformMode === 'function') {
     canvasRenderer.setPlatformMode(finalMode);
@@ -288,7 +321,7 @@ export function applyPlatformMode(mode, broadcast = true) {
   }
 
   const brandName = getStudioBrandName();
-  const isObs = window.location.search.includes('obs=true') || window.location.search.includes('overlay=true');
+  const isObs = isObsOverlayPage();
   document.title = isTiktok
     ? `${brandName}${isObs ? ' (OBS Overlay)' : ''} - TikTok LIVE AI Studio`
     : `${brandName}${isObs ? ' (OBS Overlay)' : ''} - Shopee Live Studio & AI Streamer Generator`;
@@ -301,8 +334,265 @@ export function applyPlatformMode(mode, broadcast = true) {
     if (document.getElementById('stage-script-text')) loadCurrentStageText();
   }
 
+  if (isObs && typeof renderObsRemoteUI === 'function') {
+    renderObsRemoteUI();
+  }
+
   if (broadcast && studioSyncChannel) {
     studioSyncChannel.postMessage({ type: 'UPDATE_PLATFORM_MODE', mode: finalMode });
+  }
+}
+
+export function getStudioStateSnapshot() {
+  const perfMode = localStorage.getItem('dincox_performance_mode') || canvasRenderer.performanceMode || 'standard';
+  const chkLoop = document.getElementById('chk-loop-all-products');
+  const chkFlash = document.getElementById('chk-show-flash-sale');
+  const chkSub = document.getElementById('chk-show-subtitles');
+  const chkCard = document.getElementById('chk-show-product-card');
+  const chkAdv = document.getElementById('chk-advanced-mode');
+  const chkLip = document.getElementById('chk-use-lipsync-video');
+  const flashInput = document.getElementById('flash-sale-title-input');
+
+  return {
+    platformMode: canvasRenderer.isTiktokMode() ? 'tiktok' : 'shopee',
+    branch: getStudioBrandName(),
+    performanceMode: perfMode,
+    productId: activeProduct ? activeProduct.id : null,
+    presenterId: activePresenter ? activePresenter.id : null,
+    stageIdx: activeStageIdx,
+    speechText: canvasRenderer.speechText || '',
+    speechStage: canvasRenderer.speechStage || '',
+    loopAllProducts: chkLoop ? chkLoop.checked : (localStorage.getItem('dincox_loop_all_products') !== 'false'),
+    showProductCard: chkCard ? chkCard.checked : canvasRenderer.showProductCard,
+    showSubtitles: chkSub ? chkSub.checked : canvasRenderer.showSubtitles,
+    showFlashSale: chkFlash ? chkFlash.checked : canvasRenderer.showFlashSaleBanner,
+    flashSaleTitle: flashInput ? flashInput.value : canvasRenderer.flashSaleTitle,
+    advancedMode: chkAdv ? chkAdv.checked : document.body.classList.contains('advanced-mode'),
+    useLipSyncVideo: chkLip ? chkLip.checked : lipSyncClient.useLipSyncVideo,
+    preferredVoice: speechEngine.preferredVoice || 'auto',
+    productCardPos: canvasRenderer.productCardPos ? { ...canvasRenderer.productCardPos } : null,
+    storeHeaderPos: canvasRenderer.storeHeaderPos ? { ...canvasRenderer.storeHeaderPos } : null,
+    isSequencePlaying
+  };
+}
+
+export function buildObsOverlayUrl() {
+  const state = getStudioStateSnapshot();
+  const params = new URLSearchParams();
+  params.set('obs', 'true');
+  params.set('platform', state.platformMode);
+
+  if (state.branch && state.branch !== 'DinCox') {
+    params.set('brand', state.branch);
+  }
+  if (state.performanceMode && state.performanceMode !== 'standard') {
+    params.set('perf', state.performanceMode);
+  }
+  params.set('card', state.showProductCard ? '1' : '0');
+  params.set('sub', state.showSubtitles ? '1' : '0');
+  params.set('flash', state.showFlashSale ? '1' : '0');
+  if (state.flashSaleTitle && state.flashSaleTitle !== '🔥 GIÁ LIVE ƯU ĐÃI') {
+    params.set('flashTitle', state.flashSaleTitle);
+  }
+  if (state.advancedMode) {
+    params.set('adv', '1');
+  }
+  if (state.useLipSyncVideo === false) {
+    params.set('lipsync', '0');
+  }
+  if (state.loopAllProducts === false) {
+    params.set('loop', '0');
+  }
+  if (state.productId) {
+    params.set('prod', String(state.productId));
+  }
+  if (state.presenterId) {
+    params.set('mc', String(state.presenterId));
+  }
+  if (state.preferredVoice && state.preferredVoice !== 'auto') {
+    params.set('voice', state.preferredVoice);
+  }
+  if (state.productCardPos && typeof state.productCardPos.x === 'number' && typeof state.productCardPos.y === 'number') {
+    params.set('cardPos', `${Math.round(state.productCardPos.x)},${Math.round(state.productCardPos.y)}`);
+  }
+  if (
+    state.platformMode !== 'tiktok' &&
+    state.branch &&
+    state.branch.toLowerCase() === 'dincox2' &&
+    state.storeHeaderPos &&
+    typeof state.storeHeaderPos.x === 'number' &&
+    typeof state.storeHeaderPos.y === 'number'
+  ) {
+    params.set('headerPos', `${Math.round(state.storeHeaderPos.x)},${Math.round(state.storeHeaderPos.y)}`);
+  }
+
+  return `${window.location.origin}${window.location.pathname}?${params.toString()}`;
+}
+
+function parseObsUrlSnapshot() {
+  const params = new URLSearchParams(window.location.search);
+  const snapshot = {};
+
+  const platformParam = params.get('platform');
+  if (platformParam === 'tiktok' || platformParam === 'shopee') {
+    snapshot.platformMode = platformParam;
+  }
+  const brandParam = params.get('brand');
+  if (brandParam && brandParam.trim()) {
+    snapshot.branch = brandParam.trim();
+  }
+  const perfParam = params.get('perf');
+  if (perfParam === 'standard' || perfParam === 'eco' || perfParam === 'audio_only') {
+    snapshot.performanceMode = perfParam;
+  }
+  if (params.has('card')) {
+    snapshot.showProductCard = params.get('card') !== '0' && params.get('card') !== 'false';
+  }
+  if (params.has('sub')) {
+    snapshot.showSubtitles = params.get('sub') !== '0' && params.get('sub') !== 'false';
+  }
+  if (params.has('flash')) {
+    snapshot.showFlashSale = params.get('flash') === '1' || params.get('flash') === 'true';
+  }
+  if (params.has('flashTitle')) {
+    snapshot.flashSaleTitle = params.get('flashTitle');
+  }
+  if (params.has('adv')) {
+    snapshot.advancedMode = params.get('adv') === '1' || params.get('adv') === 'true';
+  }
+  if (params.has('lipsync')) {
+    snapshot.useLipSyncVideo = params.get('lipsync') !== '0' && params.get('lipsync') !== 'false';
+  }
+  if (params.has('loop')) {
+    snapshot.loopAllProducts = params.get('loop') !== '0' && params.get('loop') !== 'false';
+  }
+  if (params.has('prod')) {
+    snapshot.productId = params.get('prod');
+  }
+  if (params.has('mc')) {
+    snapshot.presenterId = params.get('mc');
+  }
+  if (params.has('voice')) {
+    snapshot.preferredVoice = params.get('voice');
+  }
+  const parsePos = (raw) => {
+    if (!raw) return null;
+    const parts = raw.split(',').map(Number);
+    if (parts.length === 2 && Number.isFinite(parts[0]) && Number.isFinite(parts[1])) {
+      return { x: parts[0], y: parts[1] };
+    }
+    return null;
+  };
+  const cardPos = parsePos(params.get('cardPos'));
+  if (cardPos) snapshot.productCardPos = cardPos;
+  const headerPos = parsePos(params.get('headerPos'));
+  if (headerPos) snapshot.storeHeaderPos = headerPos;
+
+  return snapshot;
+}
+
+export function applyStudioStateSnapshot(state, { persist = false } = {}) {
+  if (!state || typeof state !== 'object') return;
+
+  if (state.branch) {
+    applyStudioBrand(state.branch);
+    restoreProductsCatalogFromLocalStorage();
+    renderProductList();
+  }
+
+  if (state.platformMode === 'tiktok' || state.platformMode === 'shopee') {
+    applyPlatformMode(state.platformMode, false, persist);
+  }
+
+  if (state.performanceMode) {
+    applyPerformanceMode(state.performanceMode, false, persist);
+  }
+
+  if (typeof state.showProductCard === 'boolean') {
+    canvasRenderer.setShowProductCard(state.showProductCard);
+    const el = document.getElementById('chk-show-product-card');
+    if (el) el.checked = state.showProductCard;
+  }
+
+  if (typeof state.showSubtitles === 'boolean') {
+    canvasRenderer.setShowSubtitles(state.showSubtitles);
+    const el = document.getElementById('chk-show-subtitles');
+    if (el) el.checked = state.showSubtitles;
+  }
+
+  if (typeof state.showFlashSale === 'boolean') {
+    canvasRenderer.setShowFlashSaleBanner(state.showFlashSale);
+    const el = document.getElementById('chk-show-flash-sale');
+    if (el) el.checked = state.showFlashSale;
+  }
+
+  if (typeof state.flashSaleTitle === 'string') {
+    canvasRenderer.setFlashSaleTitle(state.flashSaleTitle);
+    const el = document.getElementById('flash-sale-title-input');
+    if (el) el.value = state.flashSaleTitle;
+  }
+
+  if (typeof state.advancedMode === 'boolean') {
+    document.body.classList.toggle('advanced-mode', state.advancedMode);
+    const el = document.getElementById('chk-advanced-mode');
+    if (el) el.checked = state.advancedMode;
+  }
+
+  if (typeof state.loopAllProducts === 'boolean') {
+    const el = document.getElementById('chk-loop-all-products');
+    if (el) el.checked = state.loopAllProducts;
+  }
+
+  if (typeof state.useLipSyncVideo === 'boolean') {
+    lipSyncClient.setUseLipSyncFlag(state.useLipSyncVideo);
+    const el = document.getElementById('chk-use-lipsync-video');
+    if (el) el.checked = state.useLipSyncVideo;
+  }
+
+  if (typeof state.preferredVoice === 'string' && state.preferredVoice) {
+    speechEngine.setPreferredVoice(state.preferredVoice);
+    const sel = document.getElementById('native-voice-select');
+    if (sel) sel.value = state.preferredVoice;
+  }
+
+  if (state.presenterId) {
+    const targetP = PRESENTERS.find(p => p.id === state.presenterId);
+    if (targetP && (!activePresenter || activePresenter.id !== targetP.id)) {
+      selectPresenter(targetP, false);
+    }
+  }
+
+  if (state.productId && (!activeProduct || String(activeProduct.id) !== String(state.productId))) {
+    const targetProd = DINCOX_PRODUCTS.find(p => String(p.id) === String(state.productId));
+    if (targetProd) {
+      selectProduct(targetProd, false);
+    }
+  }
+
+  if (typeof state.stageIdx === 'number' && currentScriptStages && currentScriptStages[state.stageIdx]) {
+    activeStageIdx = state.stageIdx;
+    renderScriptTabs();
+    renderTimelineSteps();
+    loadCurrentStageText();
+  }
+
+  if (state.speechText) {
+    canvasRenderer.setSpeechState(state.speechText, state.speechStage || '');
+  }
+
+  if (state.productCardPos && typeof state.productCardPos.x === 'number' && typeof state.productCardPos.y === 'number') {
+    canvasRenderer.setProductCardPosition(state.productCardPos.x, state.productCardPos.y, persist);
+  }
+  if (state.storeHeaderPos && typeof state.storeHeaderPos.x === 'number' && typeof state.storeHeaderPos.y === 'number') {
+    canvasRenderer.setStoreHeaderPosition(state.storeHeaderPos.x, state.storeHeaderPos.y, persist);
+  }
+
+  if (state.elevenLabsConfig && typeof state.elevenLabsConfig === 'object') {
+    speechEngine.setElevenLabsConfig(state.elevenLabsConfig);
+  }
+
+  if (isObsOverlayPage()) {
+    renderObsRemoteUI();
   }
 }
 
@@ -322,15 +612,18 @@ if (studioSyncChannel) {
         if (!isSequencePlaying) {
           playScriptSequence(false);
         }
+        if (isObsOverlayPage()) renderObsRemoteUI();
         break;
       case 'STOP_SEQUENCE':
         if (isSequencePlaying) {
           playScriptSequence(false);
         }
+        if (isObsOverlayPage()) renderObsRemoteUI();
         break;
       case 'RELOAD_CATALOG':
         restoreProductsCatalogFromLocalStorage();
         renderProductList();
+        if (isObsOverlayPage()) renderObsRemoteUI();
         break;
       case 'SELECT_PRODUCT':
         if (data.productId) {
@@ -348,6 +641,7 @@ if (studioSyncChannel) {
             renderScriptTabs();
             renderTimelineSteps();
             loadCurrentStageText();
+            if (isObsOverlayPage()) renderObsRemoteUI();
           }
 
           const videoUrlToUse = (target && target.videoUrl) ? target.videoUrl : data.productVideoUrl;
@@ -410,6 +704,13 @@ if (studioSyncChannel) {
           const el = document.getElementById('chk-advanced-mode');
           if (el) el.checked = isEnabled;
           if (activeProduct) selectProduct(activeProduct, false);
+        } else if (data.key === 'useLipSyncVideo') {
+          lipSyncClient.setUseLipSyncFlag(!!data.value);
+          const el = document.getElementById('chk-use-lipsync-video');
+          if (el) el.checked = !!data.value;
+        } else if (data.key === 'loopAllProducts') {
+          const el = document.getElementById('chk-loop-all-products');
+          if (el) el.checked = !!data.value;
         }
         break;
       case 'UPDATE_SCRIPT_TEXT':
@@ -474,31 +775,66 @@ if (studioSyncChannel) {
         break;
       case 'UPDATE_PLATFORM_MODE':
         if (data.mode) {
-          applyPlatformMode(data.mode, false);
+          applyPlatformMode(data.mode, false, !isObsOverlayPage());
         }
+        break;
+      case 'UPDATE_ELEVENLABS_CONFIG':
+        if (data.config && typeof data.config === 'object') {
+          speechEngine.setElevenLabsConfig(data.config);
+        }
+        break;
+      case 'REQUEST_STUDIO_STATE':
+        if (!isObsOverlayPage() && studioSyncChannel) {
+          studioSyncChannel.postMessage({
+            type: 'SYNC_STUDIO_STATE',
+            state: getStudioStateSnapshot()
+          });
+        }
+        break;
+      case 'SYNC_STUDIO_STATE':
+        if (isObsOverlayPage() && data.state) {
+          applyStudioStateSnapshot(data.state, { persist: false });
+        }
+        break;
+      case 'RELOAD_LIPSYNC_META':
+        lipSyncClient.reloadMetaMap();
+        updateLipSyncCacheStatusUI();
+        break;
+      case 'PLAY_LIPSYNC_STAGE':
+        if (data.productId !== undefined && typeof data.stageIdx === 'number') {
+          tryPlayStageLipSync(data.productId, data.stageIdx, data.text || '', data.stageName || '', null, false);
+        }
+        break;
+      case 'STOP_LIPSYNC_STAGE':
+        presenterEngine.stopLipSyncClip(false);
         break;
     }
   };
 }
 
 // Global Performance & CPU Optimizer Mode Handler (Standard 1080p vs Eco 720p vs Audio-Only)
-export function applyPerformanceMode(mode, broadcast = true) {
+export function applyPerformanceMode(mode, broadcast = true, persist = true) {
   const isAudioOnly = mode === 'audio_only';
   const isEco = mode === 'eco';
   const isStandard = !isEco && !isAudioOnly;
   const finalMode = isAudioOnly ? 'audio_only' : (isEco ? 'eco' : 'standard');
 
-  try {
-    localStorage.setItem('dincox_performance_mode', finalMode);
-    localStorage.setItem('dincox_audio_only_mode', isAudioOnly ? 'true' : 'false');
-  } catch (e) {}
+  if (persist) {
+    try {
+      localStorage.setItem('dincox_performance_mode', finalMode);
+      localStorage.setItem('dincox_audio_only_mode', isAudioOnly ? 'true' : 'false');
+    } catch (e) {}
+  }
 
   // Update presenterEngine audio-only state
   if (presenterEngine && typeof presenterEngine.setAudioOnlyMode === 'function') {
     presenterEngine.setAudioOnlyMode(isAudioOnly);
   }
 
-  // Toggle CSS class on body (disables heavy backdrop blur & intensive shadows on low-spec PCs)
+  // Toggle CSS class on html & body (disables heavy backdrop blur & intensive shadows on low-spec PCs)
+  document.documentElement.classList.toggle('eco-mode', isEco);
+  document.documentElement.classList.toggle('audio-only-mode', isAudioOnly);
+  document.documentElement.classList.toggle('standard-mode', isStandard);
   document.body.classList.toggle('eco-mode', isEco);
   document.body.classList.toggle('audio-only-mode', isAudioOnly);
   document.body.classList.toggle('standard-mode', isStandard);
@@ -710,6 +1046,11 @@ function renderProductList() {
 
 function selectProduct(product, broadcast = true) {
   activeProduct = product;
+  if (!isObsOverlayPage() && product && product.id && typeof localStorage !== 'undefined') {
+    try {
+      localStorage.setItem('dincox_selected_product_id', String(product.id));
+    } catch (e) {}
+  }
   currentScriptStages = generateScriptForProduct(activeProduct);
   activeStageIdx = 0;
 
@@ -739,6 +1080,7 @@ function selectProduct(product, broadcast = true) {
   renderScriptTabs();
   renderTimelineSteps();
   loadCurrentStageText();
+  updateLipSyncCacheStatusUI();
 
   if (broadcast && studioSyncChannel) {
     // Broadcast product selection and lightweight video reference key
@@ -1192,8 +1534,9 @@ function speakLiveReply(replyText, broadcast = true) {
   const cleanText = replyText.trim();
   const wasSequencePlaying = isSequencePlaying;
 
-  // Interrupt current speech
+  // Interrupt current speech & any active lip-sync clip
   speechEngine.stop();
+  presenterEngine.stopLipSyncClip(false);
   if (wasSequencePlaying) {
     isSequencePlaying = false;
   }
@@ -1251,10 +1594,225 @@ function speakLiveReply(replyText, broadcast = true) {
   });
 }
 
+// --- AI Lip-Sync Stage Playback & Worker Generation Helpers ---
+const _lipSyncBlobUrlCache = new Map();
+
+async function getCachedLipSyncUrl(productId, stageIdx) {
+  const key = LipSyncClient.getStageKey(productId, stageIdx);
+  const blob = await videoCacheDB.get(key);
+  if (!blob) return null;
+  if (_lipSyncBlobUrlCache.has(key)) {
+    const oldUrl = _lipSyncBlobUrlCache.get(key);
+    if (oldUrl) return oldUrl;
+  }
+  const url = URL.createObjectURL(blob);
+  _lipSyncBlobUrlCache.set(key, url);
+  return url;
+}
+
+function invalidateLipSyncBlobUrl(key) {
+  if (_lipSyncBlobUrlCache.has(key)) {
+    try { URL.revokeObjectURL(_lipSyncBlobUrlCache.get(key)); } catch (e) {}
+    _lipSyncBlobUrlCache.delete(key);
+  }
+}
+
+async function tryPlayStageLipSync(productId, stageIdx, stageText, stageName, onEnd, broadcast = false) {
+  if (!lipSyncClient.useLipSyncVideo || !productId) return false;
+  const blobUrl = await getCachedLipSyncUrl(productId, stageIdx);
+  if (!blobUrl) return false;
+
+  speechEngine.stop();
+  canvasRenderer.setSpeechState(stageText, stageName || 'AI Lip-Sync');
+  if (broadcast && studioSyncChannel) {
+    studioSyncChannel.postMessage({
+      type: 'PLAY_LIPSYNC_STAGE',
+      productId,
+      stageIdx,
+      text: stageText,
+      stageName: stageName || 'AI Lip-Sync'
+    });
+  }
+
+  return presenterEngine.playLipSyncClip(blobUrl, {
+    audioHook: (el) => videoExporter.attachMediaAudio(el),
+    onEnd: () => {
+      if (typeof onEnd === 'function') onEnd();
+    },
+    onError: () => {
+      if (typeof onEnd === 'function') onEnd();
+    }
+  });
+}
+
+async function updateLipSyncCacheStatusUI() {
+  const el = document.getElementById('lipsync-product-cache-status');
+  if (!el || !activeProduct) return;
+  const prodId = activeProduct.id;
+  const total = currentScriptStages ? currentScriptStages.length : 0;
+  let cached = 0;
+  for (let i = 0; i < total; i++) {
+    const key = LipSyncClient.getStageKey(prodId, i);
+    const blob = await videoCacheDB.get(key);
+    if (blob) cached++;
+  }
+  if (!activeProduct || activeProduct.id !== prodId) return;
+  const color = cached > 0 && cached === total ? '#34d399' : (cached > 0 ? '#fbbf24' : '#cbd5e1');
+  el.innerHTML = `📦 Cache Lip-Sync sản phẩm này: <strong style="color: ${color};">${cached}/${total} giai đoạn</strong>`;
+}
+
+async function resolveCurrentMcFaceBlob() {
+  // 1. Product-specific MC MP4 video in IndexedDB
+  if (activeProduct && activeProduct.videoUrl && activeProduct.videoUrl.startsWith('idb:')) {
+    const key = activeProduct.videoUrl.replace('idb:', '');
+    const prodBlob = await videoCacheDB.get(key);
+    if (prodBlob) {
+      return { blob: prodBlob, filename: `${key}.mp4`, sourceKey: key };
+    }
+  }
+  // 2. Default uploaded MC MP4 video in IndexedDB
+  const defaultBlob = await videoCacheDB.get('default_mc_video');
+  if (defaultBlob) {
+    return { blob: defaultBlob, filename: 'default_mc_video.mp4', sourceKey: 'default_mc_video' };
+  }
+  // 3. Static MC portrait avatar image (e.g. ./assets/presenter_female.png)
+  if (activePresenter && activePresenter.avatar) {
+    const cleanUrl = activePresenter.avatar.startsWith('/assets/') ? '.' + activePresenter.avatar : activePresenter.avatar;
+    const res = await fetch(cleanUrl);
+    if (res.ok) {
+      const imgBlob = await res.blob();
+      return { blob: imgBlob, filename: `${activePresenter.id || 'mc'}_avatar.png`, sourceKey: activePresenter.id || 'avatar' };
+    }
+  }
+  return null;
+}
+
+let isGeneratingLipSync = false;
+
+async function generateLipSyncForActiveProduct() {
+  if (isGeneratingLipSync || !activeProduct) return;
+  const progressEl = document.getElementById('lipsync-gen-progress');
+  const btnGen = document.getElementById('btn-generate-lipsync-product');
+  const voiceSelect = document.getElementById('lipsync-voice-select');
+  const engineSelect = document.getElementById('lipsync-engine-select');
+
+  const voice = voiceSelect ? voiceSelect.value : (activePresenter?.gender === 'male' ? 'vi-VN-NamMinhNeural' : 'vi-VN-HoaiMyNeural');
+  const engine = engineSelect ? engineSelect.value : 'auto';
+  const rate = activePresenter?.voiceRate || 1.05;
+
+  isGeneratingLipSync = true;
+  if (btnGen) btnGen.disabled = true;
+  if (progressEl) {
+    progressEl.classList.remove('hidden');
+    progressEl.textContent = '⏳ Đang kiểm tra kết nối AI Worker & chuẩn bị video MC mẫu...';
+  }
+
+  try {
+    const health = await lipSyncClient.checkHealth();
+    if (!health.ok) {
+      throw new Error(`Không kết nối được AI Worker (${lipSyncClient.workerUrl}): ${health.error}`);
+    }
+
+    const faceSource = await resolveCurrentMcFaceBlob();
+    if (!faceSource || !faceSource.blob) {
+      throw new Error('Không tìm thấy Video MC hoặc Ảnh chân dung đầu vào!');
+    }
+
+    const total = currentScriptStages.length;
+    let generatedCount = 0;
+
+    for (let i = 0; i < total; i++) {
+      const st = currentScriptStages[i];
+      const textHash = LipSyncClient.computeTextHash(st.text, voice, faceSource.sourceKey);
+      const existingMeta = lipSyncClient.getStageMeta(activeProduct.id, i);
+      const cacheKey = LipSyncClient.getStageKey(activeProduct.id, i);
+
+      const existingBlob = await videoCacheDB.get(cacheKey);
+      if (existingBlob && (!existingMeta || existingMeta.textHash === textHash)) {
+        if (!existingMeta) {
+          lipSyncClient.setStageMeta(activeProduct.id, i, {
+            textHash,
+            engine: 'musetalk',
+            durationSec: 0,
+            voice,
+            updatedAt: Date.now()
+          });
+        }
+        if (progressEl) {
+          progressEl.textContent = `⏭️ Bỏ qua giai đoạn ${i + 1}/${total} (${st.stage}) — đã có cache khớp kịch bản.`;
+        }
+        continue;
+      }
+
+      if (progressEl) {
+        progressEl.textContent = `🎬 Đang sinh Lip-Sync ${i + 1}/${total} (${st.stage}) qua ${health.default_engine}...`;
+      }
+
+      const { videoBlob, engineUsed, durationSec } = await lipSyncClient.generateStageLipSync({
+        faceBlob: faceSource.blob,
+        faceFilename: faceSource.filename,
+        text: st.text,
+        voice,
+        rate,
+        engine,
+        onProgress: (msg) => {
+          if (progressEl) {
+            progressEl.textContent = `🎬 [${i + 1}/${total} - ${st.stage}] ${msg}`;
+          }
+        }
+      });
+
+      invalidateLipSyncBlobUrl(cacheKey);
+      await videoCacheDB.set(cacheKey, videoBlob);
+      lipSyncClient.setStageMeta(activeProduct.id, i, {
+        textHash,
+        engine: engineUsed,
+        durationSec,
+        voice,
+        updatedAt: Date.now()
+      });
+      generatedCount++;
+      updateLipSyncCacheStatusUI();
+    }
+
+    studioSyncChannel?.postMessage({ type: 'RELOAD_LIPSYNC_META' });
+    if (progressEl) {
+      progressEl.textContent = `✅ Hoàn tất! Đã tạo mới ${generatedCount} clip Lip-Sync và lưu vào IndexedDB.`;
+    }
+    alert(`🎉 Hoàn tất sinh Video Lip-Sync cho "${activeProduct.name}"!\nBấm "Phát Kịch Bản Tự Động" hoặc "Đọc Thử" để xem MC nhép môi khớp 100% kịch bản.`);
+  } catch (err) {
+    console.error('[LipSync] Generation error:', err);
+    if (progressEl) {
+      progressEl.textContent = `❌ Lỗi: ${err.message}`;
+    }
+    alert(`⚠️ Không thể sinh Video Lip-Sync:\n${err.message}`);
+  } finally {
+    isGeneratingLipSync = false;
+    if (btnGen) btnGen.disabled = false;
+    updateLipSyncCacheStatusUI();
+  }
+}
+
+async function clearLipSyncForActiveProduct() {
+  if (!activeProduct) return;
+  const removedKeys = lipSyncClient.clearProductMeta(activeProduct.id);
+  for (let i = 0; i < (currentScriptStages?.length || 6); i++) {
+    const k = LipSyncClient.getStageKey(activeProduct.id, i);
+    if (!removedKeys.includes(k)) removedKeys.push(k);
+  }
+  for (const key of removedKeys) {
+    invalidateLipSyncBlobUrl(key);
+    await videoCacheDB.delete(key);
+  }
+  updateLipSyncCacheStatusUI();
+  studioSyncChannel?.postMessage({ type: 'RELOAD_LIPSYNC_META' });
+}
+
 // Play script sequence automatically stage by stage
 function playScriptSequence(broadcast = true) {
   if (isSequencePlaying) {
     speechEngine.stop();
+    presenterEngine.stopLipSyncClip(false);
     isSequencePlaying = false;
     const btn = document.getElementById('btn-play-full-sequence');
     if (btn) btn.innerHTML = `<i data-lucide="play"></i> Phát Kịch Bản Tự Động`;
@@ -1277,7 +1835,7 @@ function playScriptSequence(broadcast = true) {
   playNextStageInSequence();
 }
 
-function playNextStageInSequence() {
+async function playNextStageInSequence() {
   const isLoopAll = document.getElementById('chk-loop-all-products').checked;
 
   if (!isSequencePlaying) {
@@ -1324,16 +1882,29 @@ function playNextStageInSequence() {
   loadCurrentStageText();
 
   const currentStage = currentScriptStages[activeStageIdx];
+  const onStageComplete = () => {
+    if (isSequencePlaying) {
+      activeStageIdx++;
+      setTimeout(() => playNextStageInSequence(), 500);
+    }
+  };
+
+  // Prefer cached AI Lip-Sync MP4 clip if enabled and available for this stage
+  const playedLipSync = await tryPlayStageLipSync(
+    activeProduct ? activeProduct.id : null,
+    activeStageIdx,
+    currentStage.text,
+    currentStage.stage,
+    onStageComplete,
+    false
+  );
+  if (playedLipSync) return;
+
   speechEngine.speak(currentStage.text, {
     pitch: activePresenter.voicePitch,
     rate: activePresenter.voiceRate,
     gender: activePresenter.gender,
-    onEnd: () => {
-      if (isSequencePlaying) {
-        activeStageIdx++;
-        setTimeout(() => playNextStageInSequence(), 800);
-      }
-    }
+    onEnd: onStageComplete
   });
 }
 
@@ -1356,12 +1927,17 @@ async function toggleVideoRecording() {
     const chkDesktop = document.getElementById('chk-record-desktop');
     const chkMic = document.getElementById('chk-record-mic');
     const hasElevenLabs = speechEngine.elevenLabsConfig && speechEngine.elevenLabsConfig.enabled && !!speechEngine.elevenLabsConfig.apiKey;
+    const hasLipSyncAudio = !!(
+      lipSyncClient.useLipSyncVideo &&
+      activeProduct &&
+      lipSyncClient.countCachedStagesForProduct(activeProduct.id, currentScriptStages?.length || 0) > 0
+    );
 
     let hasAudioSource = false;
 
     // 1. Pure Desktop/System Digital Audio Capture (No mic noise, captures WebSpeech Hoài My / Nam Minh)
     if (chkDesktop && chkDesktop.checked) {
-      if (!hasElevenLabs) {
+      if (!hasElevenLabs && !hasLipSyncAudio) {
         const res = await videoExporter.attachSystemAudioStream({ requireSystemAudio: true });
         if (res && res.ok) {
           hasAudioSource = true;
@@ -1397,7 +1973,7 @@ async function toggleVideoRecording() {
       if (micAttached) hasAudioSource = true;
     }
 
-    if (hasElevenLabs) {
+    if (hasElevenLabs || hasLipSyncAudio) {
       hasAudioSource = true;
     }
 
@@ -1479,6 +2055,19 @@ async function toggleVideoRecording() {
 
 // Bind Events
 function bindEvents() {
+  const isObsTab = isObsOverlayPage();
+
+  const chkLoopAllProducts = document.getElementById('chk-loop-all-products');
+  const savedLoopAll = localStorage.getItem('dincox_loop_all_products') === null ? true : (localStorage.getItem('dincox_loop_all_products') === 'true');
+  if (chkLoopAllProducts) {
+    chkLoopAllProducts.checked = savedLoopAll;
+    chkLoopAllProducts.addEventListener('change', (e) => {
+      const isChecked = e.target.checked;
+      localStorage.setItem('dincox_loop_all_products', isChecked ? 'true' : 'false');
+      studioSyncChannel?.postMessage({ type: 'TOGGLE_SETTING', key: 'loopAllProducts', value: isChecked });
+    });
+  }
+
   const chkShowFlashSale = document.getElementById('chk-show-flash-sale');
   const savedShowFlashSale = localStorage.getItem('dincox_show_flash_sale') === 'true'; // Default false (hidden)
   if (chkShowFlashSale) {
@@ -1799,10 +2388,23 @@ function bindEvents() {
     populateVoiceSelector();
   });
 
-  document.getElementById('btn-preview-speech')?.addEventListener('click', () => {
+  document.getElementById('btn-preview-speech')?.addEventListener('click', async () => {
     const text = document.getElementById('script-text-input')?.value || '';
     const apiKey = document.getElementById('elevenlabs-api-key')?.value?.trim();
     const isEnabled = document.getElementById('chk-use-elevenlabs')?.checked;
+
+    const stageObj = currentScriptStages && currentScriptStages[activeStageIdx];
+    if (activeProduct && stageObj) {
+      const playedLipSync = await tryPlayStageLipSync(
+        activeProduct.id,
+        activeStageIdx,
+        text || stageObj.text,
+        stageObj.stage,
+        null,
+        true
+      );
+      if (playedLipSync) return;
+    }
 
     if (!apiKey && isEnabled) {
       alert("⚠️ Lưu ý: Bạn chưa nhập API Key ElevenLabs!\n\nHệ thống sẽ tạm thời đọc thử bằng Giọng Mặc Định của Trình Duyệt. Để sử dụng giọng nữ siêu thực của ElevenLabs, vui lòng mở khung 'Giọng Đọc Siêu Thực ElevenLabs' bên dưới và dán API Key của bạn vào nhé.");
@@ -1817,7 +2419,64 @@ function bindEvents() {
 
   document.getElementById('btn-stop-speech')?.addEventListener('click', () => {
     speechEngine.stop();
+    presenterEngine.stopLipSyncClip(false);
+    studioSyncChannel?.postMessage({ type: 'STOP_LIPSYNC_STAGE' });
   });
+
+  // Free AI Lip-Sync Worker Box Bindings
+  const lipsyncForm = document.getElementById('lipsync-form');
+  document.getElementById('toggle-lipsync-box')?.addEventListener('click', () => {
+    lipsyncForm?.classList.toggle('hidden');
+    updateLipSyncCacheStatusUI();
+  });
+
+  const lipsyncWorkerUrlInput = document.getElementById('lipsync-worker-url');
+  if (lipsyncWorkerUrlInput) {
+    lipsyncWorkerUrlInput.value = lipSyncClient.workerUrl;
+    lipsyncWorkerUrlInput.addEventListener('change', (e) => {
+      lipSyncClient.setWorkerUrl(e.target.value);
+    });
+  }
+
+  document.getElementById('btn-check-lipsync-worker')?.addEventListener('click', async () => {
+    const statusBadge = document.getElementById('lipsync-worker-status');
+    const urlVal = lipsyncWorkerUrlInput ? lipsyncWorkerUrlInput.value : lipSyncClient.workerUrl;
+    if (statusBadge) {
+      statusBadge.className = 'elevenlabs-status-badge status-idle';
+      statusBadge.textContent = '⏳ Đang kiểm tra kết nối Worker...';
+    }
+    const res = await lipSyncClient.checkHealth(urlVal);
+    if (statusBadge) {
+      if (res.ok) {
+        statusBadge.className = 'elevenlabs-status-badge status-active';
+        statusBadge.textContent = `🟢 Đã kết nối: ${res.default_engine.toUpperCase()} (${res.gpu || 'CPU'}${res.vram_gb ? ' • ' + res.vram_gb + 'GB VRAM' : ''})`;
+      } else {
+        statusBadge.className = 'elevenlabs-status-badge status-error';
+        statusBadge.textContent = `🔴 Chưa kết nối được (${res.error})`;
+      }
+    }
+  });
+
+  document.getElementById('btn-generate-lipsync-product')?.addEventListener('click', generateLipSyncForActiveProduct);
+
+  document.getElementById('btn-clear-lipsync-product')?.addEventListener('click', async () => {
+    if (!activeProduct) return;
+    if (confirm(`🗑️ Xóa toàn bộ video Lip-Sync đã cache của "${activeProduct.name}"?`)) {
+      await clearLipSyncForActiveProduct();
+    }
+  });
+
+  const chkUseLipSync = document.getElementById('chk-use-lipsync-video');
+  if (chkUseLipSync) {
+    chkUseLipSync.checked = lipSyncClient.useLipSyncVideo;
+    chkUseLipSync.addEventListener('change', (e) => {
+      const enabled = e.target.checked;
+      lipSyncClient.setUseLipSyncFlag(enabled);
+      studioSyncChannel?.postMessage({ type: 'TOGGLE_SETTING', key: 'useLipSyncVideo', value: enabled });
+    });
+  }
+
+  updateLipSyncCacheStatusUI();
 
   // Export All Scripts to JSON
   document.getElementById('btn-export-script')?.addEventListener('click', () => {
@@ -1904,7 +2563,6 @@ function bindEvents() {
   });
 
   const canvasContainerEl = document.querySelector('.canvas-container');
-  const isObsTab = window.location.search.includes('obs=true') || window.location.search.includes('overlay=true');
   if (canvasContainerEl && canvas && !isObsTab) {
     let activeDragTarget = null; // 'storeHeader' | 'productCard' | null
     let dragOffsetX = 0;
@@ -1995,20 +2653,22 @@ function bindEvents() {
   }
 
   document.getElementById('btn-obs-mode')?.addEventListener('click', () => {
-    const obsUrl = `${window.location.origin}${window.location.pathname}?obs=true`;
+    const obsUrl = buildObsOverlayUrl();
     if (navigator.clipboard && navigator.clipboard.writeText) {
       navigator.clipboard.writeText(obsUrl);
     }
-    alert(`✅ ĐÃ SAO CHÉP LINK OBS OVERLAY VÀO CLIPBOARD!\n\nLink OBS chuyên dụng:\n${obsUrl}\n\nHướng dẫn kết nối vào OBS:\n1. Mở phần mềm OBS ➔ Ô Sources ➔ Bấm dấu "+" ➔ Chọn "Browser".\n2. Dán đường link trên vào ô URL.\n3. Điền Width: 1080, Height: 1920 ➔ Bấm OK.\n\nHoặc bấm nút "🖥️ Pop-out OBS" để mở cửa sổ riêng và dùng Window Capture trong OBS!`);
+    const modeLabel = canvasRenderer.isTiktokMode() ? '🎵 TIKTOK LIVE AI' : '🛒 SHOPEE LIVE';
+    alert(`✅ ĐÃ SAO CHÉP LINK OBS OVERLAY (${modeLabel}) VÀO CLIPBOARD!\n\nLink OBS chuyên dụng (đã kèm toàn bộ cấu hình hiện tại):\n${obsUrl}\n\nHướng dẫn kết nối vào OBS:\n1. Mở phần mềm OBS ➔ Ô Sources ➔ Bấm dấu "+" ➔ Chọn "Browser".\n2. Dán đường link trên vào ô URL.\n3. Điền Width: 1080, Height: 1920 ➔ Bấm OK.\n\n💡 Lưu ý: Nếu bạn vừa đổi chế độ hoặc cài đặt mới cho OBS Browser Source, hãy bấm copy lại link OBS hoặc dùng nút "🖥️ Pop-out OBS" để đồng bộ real-time!`);
   });
 
   // Pop-out OBS Overlay in a dedicated separate browser window
   let obsPopupWindow = null;
   document.getElementById('btn-obs-popout')?.addEventListener('click', () => {
-    const obsUrl = `${window.location.origin}${window.location.pathname}?obs=true`;
+    const obsUrl = buildObsOverlayUrl();
 
-    // If popup already open and not closed, just focus it
+    // If popup already open and not closed, just focus it and push live state
     if (obsPopupWindow && !obsPopupWindow.closed) {
+      studioSyncChannel?.postMessage({ type: 'SYNC_STUDIO_STATE', state: getStudioStateSnapshot() });
       obsPopupWindow.focus();
       return;
     }
@@ -2645,15 +3305,17 @@ pause
   const savedElevenKey = localStorage.getItem('dincox_elevenlabs_key');
   const savedElevenVoice = localStorage.getItem('dincox_elevenlabs_voice');
   const savedElevenModel = localStorage.getItem('dincox_elevenlabs_model');
-  // Force ElevenLabs to OFF (false) on page load to protect user credits
-  localStorage.setItem('dincox_elevenlabs_enabled', 'false');
-  const savedElevenEnabled = false;
+  // Force ElevenLabs to OFF (false) on main control page load to protect user credits (never reset from OBS tab)
+  if (!isObsTab) {
+    localStorage.setItem('dincox_elevenlabs_enabled', 'false');
+  }
+  const savedElevenEnabled = isObsTab ? (localStorage.getItem('dincox_elevenlabs_enabled') === 'true') : false;
   const savedElevenConfirmVal = localStorage.getItem('dincox_elevenlabs_confirm');
   const savedElevenConfirm = savedElevenConfirmVal === null ? true : (savedElevenConfirmVal === 'true');
 
   if (savedElevenKey && elevenLabsApiKeyInput) elevenLabsApiKeyInput.value = savedElevenKey;
   if (savedElevenModel && elevenLabsModelSelect) elevenLabsModelSelect.value = savedElevenModel;
-  if (chkUseElevenLabs) chkUseElevenLabs.checked = false;
+  if (chkUseElevenLabs) chkUseElevenLabs.checked = savedElevenEnabled;
   if (chkConfirmElevenLabs) chkConfirmElevenLabs.checked = savedElevenConfirm;
 
   // Restore Voice Selection
@@ -2676,20 +3338,26 @@ pause
     return elevenLabsVoiceSelect.value;
   };
 
-  const updateElevenLabsSettings = () => {
+  const updateElevenLabsSettings = (broadcast = !isObsTab) => {
     const apiKey = elevenLabsApiKeyInput ? elevenLabsApiKeyInput.value.trim() : '';
     const voiceId = getEffectiveVoiceId();
     const modelId = elevenLabsModelSelect ? elevenLabsModelSelect.value : 'eleven_multilingual_v2';
     const enabled = chkUseElevenLabs ? chkUseElevenLabs.checked : false;
     const confirmBeforeApiCall = chkConfirmElevenLabs ? chkConfirmElevenLabs.checked : true;
 
-    localStorage.setItem('dincox_elevenlabs_key', apiKey);
-    localStorage.setItem('dincox_elevenlabs_voice', voiceId);
-    localStorage.setItem('dincox_elevenlabs_model', modelId);
-    localStorage.setItem('dincox_elevenlabs_enabled', enabled ? 'true' : 'false');
-    localStorage.setItem('dincox_elevenlabs_confirm', confirmBeforeApiCall ? 'true' : 'false');
+    if (!isObsTab) {
+      localStorage.setItem('dincox_elevenlabs_key', apiKey);
+      localStorage.setItem('dincox_elevenlabs_voice', voiceId);
+      localStorage.setItem('dincox_elevenlabs_model', modelId);
+      localStorage.setItem('dincox_elevenlabs_enabled', enabled ? 'true' : 'false');
+      localStorage.setItem('dincox_elevenlabs_confirm', confirmBeforeApiCall ? 'true' : 'false');
+    }
 
-    speechEngine.setElevenLabsConfig({ apiKey, voiceId, modelId, enabled, confirmBeforeApiCall });
+    const config = { apiKey, voiceId, modelId, enabled, confirmBeforeApiCall };
+    speechEngine.setElevenLabsConfig(config);
+    if (broadcast && studioSyncChannel && !isObsTab) {
+      studioSyncChannel.postMessage({ type: 'UPDATE_ELEVENLABS_CONFIG', config });
+    }
 
     const statusEl = document.getElementById('elevenlabs-live-status');
     if (statusEl) {
@@ -3066,7 +3734,7 @@ function initAuthGate() {
   // Validate session cryptographically
   validateStoredSession().then(isValid => {
     if (!isValid) {
-      applyPlatformMode('shopee', false);
+      applyPlatformMode('shopee', false, false);
       authOverlay.classList.remove('hidden');
       if (authBranchInput) authBranchInput.value = currentSavedBranch;
       setTimeout(() => {
@@ -3076,7 +3744,10 @@ function initAuthGate() {
       authOverlay.classList.add('hidden');
       refreshAdminOnlyControls();
       isCurrentSessionTiktokMode().then(isTk => {
-        applyPlatformMode(isTk ? 'tiktok' : 'shopee', false);
+        applyPlatformMode(isTk ? 'tiktok' : 'shopee', true, true);
+        if (studioSyncChannel) {
+          studioSyncChannel.postMessage({ type: 'SYNC_STUDIO_STATE', state: getStudioStateSnapshot() });
+        }
       });
     }
   });
@@ -3123,6 +3794,7 @@ function initAuthGate() {
       if (studioSyncChannel) {
         studioSyncChannel.postMessage({ type: 'UPDATE_BRANCH', branch: result.brand });
         studioSyncChannel.postMessage({ type: 'RELOAD_CATALOG' });
+        studioSyncChannel.postMessage({ type: 'SYNC_STUDIO_STATE', state: getStudioStateSnapshot() });
       }
 
       authOverlay.classList.add('hidden');
@@ -3459,25 +4131,32 @@ async function preloadProductVideos() {
 function init() {
   restoreCustomPresenterAvatars();
 
-  const savedBranch = localStorage.getItem('dincox_studio_branch') || 'DinCox';
+  const isObsMode = isObsOverlayPage();
+  const obsUrlSnapshot = isObsMode ? parseObsUrlSnapshot() : {};
+
+  const savedBranch = obsUrlSnapshot.branch || localStorage.getItem('dincox_studio_branch') || 'DinCox';
   applyStudioBrand(savedBranch);
+  if (isObsMode && obsUrlSnapshot.branch) {
+    restoreProductsCatalogFromLocalStorage();
+  }
 
   // Restore saved Performance & CPU Optimizer Mode (Standard: 1080p vs Eco: 720p 30fps)
-  const savedPerfMode = localStorage.getItem('dincox_performance_mode') || 'standard';
-  applyPerformanceMode(savedPerfMode, false);
+  const savedPerfMode = obsUrlSnapshot.performanceMode || localStorage.getItem('dincox_performance_mode') || 'standard';
+  applyPerformanceMode(savedPerfMode, false, !isObsMode);
 
-  const isObsMode = window.location.search.includes('obs=true') || window.location.search.includes('overlay=true');
   if (isObsMode) {
     document.body.classList.add('obs-mode');
     document.getElementById('auth-lock-overlay')?.classList.add('hidden');
-    const savedPlatform = localStorage.getItem('dincox_studio_platform') || 'shopee';
-    applyPlatformMode(savedPlatform, false);
+    const initialPlatform = obsUrlSnapshot.platformMode || localStorage.getItem('dincox_studio_platform') || 'shopee';
+    applyPlatformMode(initialPlatform, false, false);
     initObsSideRemote();
   } else {
     initAuthGate();
   }
 
-  const savedAdvancedMode = localStorage.getItem('dincox_advanced_mode') === 'true';
+  const savedAdvancedMode = (obsUrlSnapshot.advancedMode !== undefined)
+    ? obsUrlSnapshot.advancedMode
+    : (localStorage.getItem('dincox_advanced_mode') === 'true');
   if (savedAdvancedMode) {
     document.body.classList.add('advanced-mode');
   }
@@ -3495,7 +4174,72 @@ function init() {
   loadCurrentStageText();
   bindEvents();
 
-  if (activeProduct) {
+  if (isObsMode) {
+    const targetProdId = obsUrlSnapshot.productId || localStorage.getItem('dincox_selected_product_id');
+    if (targetProdId && DINCOX_PRODUCTS && DINCOX_PRODUCTS.length > 0) {
+      const foundProd = DINCOX_PRODUCTS.find(p => String(p.id) === String(targetProdId));
+      if (foundProd) {
+        activeProduct = foundProd;
+      }
+    }
+
+    if (activeProduct) {
+      selectProduct(activeProduct, false);
+    }
+
+    // Apply URL query setup overrides after bindEvents() & selectProduct() so OBS Browser Source matches Control settings
+    applyStudioStateSnapshot(obsUrlSnapshot, { persist: false });
+
+    // Listen for same-browser localStorage changes as fallback sync for OBS tab
+    window.addEventListener('storage', (e) => {
+      if (!e || !e.key) return;
+      switch (e.key) {
+        case 'dincox_studio_platform':
+          if (e.newValue) applyPlatformMode(e.newValue, false, false);
+          break;
+        case 'dincox_studio_branch':
+          if (e.newValue) {
+            applyStudioBrand(e.newValue);
+            restoreProductsCatalogFromLocalStorage();
+            renderProductList();
+            renderObsRemoteUI();
+          }
+          break;
+        case 'dincox_performance_mode':
+          if (e.newValue) applyPerformanceMode(e.newValue, false, false);
+          break;
+        case 'dincox_show_flash_sale':
+          canvasRenderer.setShowFlashSaleBanner(e.newValue === 'true');
+          break;
+        case 'dincox_flash_sale_title':
+          if (e.newValue !== null) canvasRenderer.setFlashSaleTitle(e.newValue);
+          break;
+        case 'dincox_show_subtitles':
+          canvasRenderer.setShowSubtitles(e.newValue !== 'false');
+          break;
+        case 'dincox_show_product_card':
+          canvasRenderer.setShowProductCard(e.newValue !== 'false');
+          break;
+        case 'dincox_advanced_mode':
+          document.body.classList.toggle('advanced-mode', e.newValue === 'true');
+          break;
+        case 'dincox_use_lipsync_video':
+          lipSyncClient.setUseLipSyncFlag(e.newValue !== 'false');
+          break;
+        case 'dincox_preferred_voice':
+          if (e.newValue) speechEngine.setPreferredVoice(e.newValue);
+          break;
+      }
+    });
+
+    // Request live state from open Control tab (same-browser Pop-out / tab sync)
+    if (studioSyncChannel) {
+      studioSyncChannel.postMessage({ type: 'REQUEST_STUDIO_STATE' });
+      setTimeout(() => {
+        studioSyncChannel.postMessage({ type: 'REQUEST_STUDIO_STATE' });
+      }, 450);
+    }
+  } else if (activeProduct) {
     selectProduct(activeProduct, false);
   }
 

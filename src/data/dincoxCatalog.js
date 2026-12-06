@@ -1261,7 +1261,16 @@ export function getRandomTransitionPhrase(prevProd, nextProd) {
   return fn(prevProd, nextProd);
 }
 
+let _inMemoryPlatformMode = null;
+
+export function setStudioPlatformMode(mode) {
+  _inMemoryPlatformMode = mode === 'tiktok' ? 'tiktok' : 'shopee';
+}
+
 export function getStudioPlatformMode() {
+  if (_inMemoryPlatformMode === 'tiktok' || _inMemoryPlatformMode === 'shopee') {
+    return _inMemoryPlatformMode;
+  }
   try {
     return localStorage.getItem('dincox_studio_platform') === 'tiktok' ? 'tiktok' : 'shopee';
   } catch (e) {
