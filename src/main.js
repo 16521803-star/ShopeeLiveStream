@@ -8,7 +8,7 @@ import {
   toggleProductEnabled,
   clearAllProductsFromCatalog,
   moveProductInCatalog,
-  getRandomTransitionPhrase,
+  getRandomTransitionPhrase, TRANSITION_PHRASES,
   importShopeeOfficialCatalog, 
   importWebDincoxCatalog,
   parseBatchProductsList,
@@ -25,6 +25,7 @@ import {
   setStudioBrandName,
   setStudioPlatformMode
 } from './data/dincoxCatalog.js';
+import { getVieNeuVoices, playVieNeu, prepareClips, prefetchClips, cancelUpcoming } from './engine/vieNeu.js';
 import { speechEngine, audioCacheDB } from './engine/speechSynthesizer.js';
 import { AIPresenterEngine } from './engine/aiPresenterEngine.js';
 import { ShopeeCanvasRenderer } from './engine/canvasRenderer.js';
@@ -615,6 +616,7 @@ if (studioSyncChannel) {
         if (isObsOverlayPage()) renderObsRemoteUI();
         break;
       case 'STOP_SEQUENCE':
+        voicePreparation?.abort();
         if (isSequencePlaying) {
           playScriptSequence(false);
         }
@@ -963,6 +965,13 @@ document.addEventListener('visibilitychange', () => {
 // UI Renderers
 function renderProductList() {
   const container = document.getElementById('product-selector');
+  const current = DINCOX_PRODUCTS.find(product => product.id === activeProduct?.id);
+  document.getElementById('catalog-count').textContent = DINCOX_PRODUCTS.length;
+  document.getElementById('catalog-current').hidden = !current;
+  const name = document.getElementById('catalog-current-name');
+  name.textContent = name.title = current?.name || '';
+  // Skip building hundreds of cards while the catalog is closed.
+  if (!document.getElementById('catalog-list').open) return;
 
   if (!DINCOX_PRODUCTS || DINCOX_PRODUCTS.length === 0) {
     container.innerHTML = `
@@ -1076,6 +1085,7 @@ function selectProduct(product, broadcast = true) {
   }
 
   canvasRenderer.setProduct(activeProduct);
+  scheduleVieNeuOpening?.();
   renderProductList();
   renderScriptTabs();
   renderTimelineSteps();
@@ -1618,7 +1628,7 @@ function invalidateLipSyncBlobUrl(key) {
 }
 
 async function tryPlayStageLipSync(productId, stageIdx, stageText, stageName, onEnd, broadcast = false) {
-  if (!lipSyncClient.useLipSyncVideo || !productId) return false;
+  if (speechEngine.vieNeuVoice || !lipSyncClient.useLipSyncVideo || !productId) return false;
   const blobUrl = await getCachedLipSyncUrl(productId, stageIdx);
   if (!blobUrl) return false;
 
@@ -1808,9 +1818,173 @@ async function clearLipSyncForActiveProduct() {
   studioSyncChannel?.postMessage({ type: 'RELOAD_LIPSYNC_META' });
 }
 
+let voicePreparation = null;
+let scheduleVieNeuOpening;
+
+// VieNeu gets one narration per product. Stage names belong to the editor only.
+function* productNarrations() {
+  const loop = document.getElementById('chk-loop-all-products').checked;
+  const enabled = loop ? DINCOX_PRODUCTS.filter(p => p.enabled !== false) : [];
+  const start = enabled.findIndex(p => p.id === activeProduct?.id);
+  const count = enabled.length + (start < 0 ? 1 : 0);
+  for (let offset = 0; offset < count; offset++) {
+    const product = offset ? enabled[(start + offset) % enabled.length] : activeProduct;
+    const stages = offset ? generateScriptForProduct(product) : currentScriptStages;
+    const parts = stages.map((stage, index) => ({
+      index, stage: stage.stage, text: stage.text?.trim()
+    })).filter(part => part.text);
+    if (!parts.length) continue;
+    const nextIndex = (start + offset + 1) % enabled.length;
+    const next = enabled[nextIndex];
+    if (next && next.id !== product?.id) {
+      const phrase = TRANSITION_PHRASES[nextIndex % TRANSITION_PHRASES.length];
+      parts.push({ index: -1, stage: 'Transition', text: phrase(product, next) });
+    }
+    yield {
+      product, parts, name: product?.name || 'Kịch bản',
+      text: parts.map(part => part.text).join(' ')
+    };
+  }
+}
+
+function upcomingVoiceTexts() {
+  const texts = [];
+  for (const item of productNarrations()) {
+    if (item.product === activeProduct) continue;
+    texts.push(item.text);
+    if (texts.length === 3) break;
+  }
+  return texts;
+}
+
+function voicePlaylist(fast) {
+  const items = [];
+  for (const { name, text } of productNarrations()) {
+    items.push({ name, text });
+    if (fast) break;
+  }
+  return { items, count: items.length };
+}
+
+// The server returns PCM without word timestamps. Move the visual tabs by
+// estimated word position, never stopping or restarting the audio.
+function playProductNarration(sequence) {
+  const narration = productNarrations().next().value;
+  if (!narration || (!sequence && narration.product !== activeProduct)) {
+    if (sequence) playScriptSequence();
+    document.getElementById('vieneu-status').textContent = 'Kịch bản trống. Hãy nhập lời đọc trước khi phát.';
+    return;
+  }
+  if (narration.product !== activeProduct) selectProduct(narration.product);
+  const { product, parts, text } = narration;
+  let words = 0;
+  for (const part of parts) {
+    part.start = words;
+    words += part.text.split(/\s+/).length;
+  }
+  let position = -1;
+  function updateStage(elapsed, duration) {
+    if (activeProduct !== product) return;
+    const word = duration ? words * elapsed / duration : elapsed * 3.6;
+    while (position + 1 < parts.length && parts[position + 1].start <= word) {
+      const part = parts[++position];
+      if (part.index < 0) {
+        canvasRenderer.setSpeechState(part.text, part.stage);
+      } else {
+        activeStageIdx = part.index;
+        renderScriptTabs();
+        renderTimelineSteps();
+        loadCurrentStageText();
+      }
+    }
+  }
+  updateStage(0);
+  speechEngine.speak(text, {
+    pitch: activePresenter.voicePitch, rate: activePresenter.voiceRate, gender: activePresenter.gender,
+    onVieNeuProgress: updateStage,
+    onEnd: () => {
+      if (!sequence || !isSequencePlaying) return;
+      const loop = document.getElementById('chk-loop-all-products').checked;
+      const enabled = loop ? DINCOX_PRODUCTS.filter(p => p.enabled !== false) : [];
+      if (!enabled.length) {
+        isSequencePlaying = false;
+        cancelUpcoming();
+        document.getElementById('btn-play-full-sequence').innerHTML = '<i data-lucide="play"></i> Phát Kịch Bản Tự Động';
+        createIcons({ icons });
+        return;
+      }
+      const next = (enabled.findIndex(p => p.id === product?.id) + 1) % enabled.length;
+      selectProduct(enabled[next]);
+      playNextStageInSequence();
+    }
+  });
+}
+
+async function prepareVoiceBeforeStart() {
+  if (voicePreparation) return false;
+  const voice = speechEngine.vieNeuVoice;
+  if (!voice || isSequencePlaying) return true;
+  const fast = document.getElementById('vieneu-mode').value === 'fast';
+  const controller = voicePreparation = new AbortController();
+  const dialog = document.getElementById('vieneu-preparation');
+  const progress = document.getElementById('vieneu-progress');
+  const counter = document.getElementById('vieneu-count');
+  const detail = document.getElementById('vieneu-detail');
+  const hint = document.getElementById('vieneu-hint');
+  const cancel = document.getElementById('vieneu-cancel');
+  const abort = () => controller.abort();
+  dialog.oncancel = abort;
+  cancel.onclick = abort;
+  cancel.textContent = 'Hủy chuẩn bị';
+  hint.classList.remove('error');
+  hint.textContent = fast ? 'MC sẽ đọc khi lời dẫn sản phẩm đầu tiên sẵn sàng.' : 'Phát tự động khi đủ âm thanh. Bạn có thể hủy và tiếp tục sau.';
+  detail.textContent = counter.textContent = '';
+  progress.value = 0;
+  try {
+    speechEngine.stop();
+    presenterEngine.stopLipSyncClip(false);
+    videoExporter.initAudioContext();
+    const { items, count } = voicePlaylist(fast);
+    document.getElementById('vieneu-scope').textContent = fast ? voice + ' · Chuẩn bị sản phẩm đầu tiên' : voice + ' · ' + count + ' sản phẩm';
+    progress.max = items.length || 1;
+    dialog.showModal();
+    if (!items.length) throw Error('Kịch bản trống. Hãy nhập lời đọc trước khi phát.');
+    await prepareClips(items, voice, controller.signal, (item, done, reused) => {
+      progress.value = done;
+      counter.textContent = Math.floor(100 * done / items.length) + '% · ' + done + '/' + items.length + ' sản phẩm · ' + reused + ' có sẵn';
+      detail.textContent = item.name;
+    });
+    if (!fast) {
+      detail.textContent = 'Đã chuẩn bị xong toàn bộ âm thanh.';
+      await new Promise(resolve => setTimeout(resolve, 300));
+    }
+    controller.signal.throwIfAborted();
+    if (voice !== speechEngine.vieNeuVoice || JSON.stringify(items) !== JSON.stringify(voicePlaylist(fast).items)) {
+      throw Error('Kịch bản hoặc giọng đã thay đổi. Hãy bấm phát lại.');
+    }
+    dialog.close();
+    return true;
+  } catch (error) {
+    if (controller.signal.aborted) {
+      dialog.close();
+    } else {
+      console.warn('VieNeu preparation failed', error);
+      hint.classList.add('error');
+      hint.textContent = 'Chưa bắt đầu phát. ' + error.message + ' Kiểm tra VieNeu rồi bấm phát lại để tiếp tục.';
+      cancel.textContent = 'Đóng';
+      cancel.onclick = () => dialog.close();
+      dialog.oncancel = null;
+    }
+    return false;
+  } finally {
+    voicePreparation = null;
+  }
+}
+
 // Play script sequence automatically stage by stage
-function playScriptSequence(broadcast = true) {
+async function playScriptSequence(broadcast = true, prepared = false) {
   if (isSequencePlaying) {
+    cancelUpcoming();
     speechEngine.stop();
     presenterEngine.stopLipSyncClip(false);
     isSequencePlaying = false;
@@ -1823,6 +1997,14 @@ function playScriptSequence(broadcast = true) {
     return;
   }
 
+  if (!prepared && speechEngine.vieNeuVoice) {
+    if (voicePreparation) return;
+    if (document.getElementById('vieneu-mode').value === 'fast') {
+      speechEngine.stop();
+      presenterEngine.stopLipSyncClip(false);
+      videoExporter.initAudioContext();
+    } else if (!await prepareVoiceBeforeStart()) return;
+  }
   isSequencePlaying = true;
   const btn = document.getElementById('btn-play-full-sequence');
   if (btn) btn.innerHTML = `<i data-lucide="square"></i> Dừng Kịch Bản`;
@@ -1841,6 +2023,11 @@ async function playNextStageInSequence() {
   if (!isSequencePlaying) {
     document.getElementById('btn-play-full-sequence').innerHTML = `<i data-lucide="play"></i> Phát Kịch Bản Tự Động`;
     createIcons({ icons });
+    return;
+  }
+
+  if (speechEngine.vieNeuVoice) {
+    playProductNarration(true);
     return;
   }
 
@@ -1924,9 +2111,10 @@ async function toggleVideoRecording() {
   const meterPct = document.getElementById('record-audio-meter-pct');
 
   if (!videoExporter.isRecording) {
+    if (speechEngine.vieNeuVoice && !isSequencePlaying && !await prepareVoiceBeforeStart()) return;
     const chkDesktop = document.getElementById('chk-record-desktop');
     const chkMic = document.getElementById('chk-record-mic');
-    const hasElevenLabs = speechEngine.elevenLabsConfig && speechEngine.elevenLabsConfig.enabled && !!speechEngine.elevenLabsConfig.apiKey;
+    const hasDirectVoice = speechEngine.vieNeuVoice || speechEngine.elevenLabsConfig && speechEngine.elevenLabsConfig.enabled && !!speechEngine.elevenLabsConfig.apiKey;
     const hasLipSyncAudio = !!(
       lipSyncClient.useLipSyncVideo &&
       activeProduct &&
@@ -1937,7 +2125,7 @@ async function toggleVideoRecording() {
 
     // 1. Pure Desktop/System Digital Audio Capture (No mic noise, captures WebSpeech Hoài My / Nam Minh)
     if (chkDesktop && chkDesktop.checked) {
-      if (!hasElevenLabs && !hasLipSyncAudio) {
+      if (!hasDirectVoice && !hasLipSyncAudio) {
         const res = await videoExporter.attachSystemAudioStream({ requireSystemAudio: true });
         if (res && res.ok) {
           hasAudioSource = true;
@@ -1973,7 +2161,7 @@ async function toggleVideoRecording() {
       if (micAttached) hasAudioSource = true;
     }
 
-    if (hasElevenLabs || hasLipSyncAudio) {
+    if (hasDirectVoice || hasLipSyncAudio) {
       hasAudioSource = true;
     }
 
@@ -2019,7 +2207,7 @@ async function toggleVideoRecording() {
     }
 
     if (!isSequencePlaying) {
-      playScriptSequence();
+      playScriptSequence(true, true);
     }
   } else {
     // Stop Recording (restore performance mode canvas blit setting)
@@ -2055,6 +2243,14 @@ async function toggleVideoRecording() {
 
 // Bind Events
 function bindEvents() {
+  const catalog = document.getElementById('catalog-list');
+  catalog.addEventListener('toggle', () => {
+    if (catalog.open) renderProductList();
+  });
+  document.getElementById('catalog-edit-current').addEventListener('click', () => {
+    if (activeProduct) openEditModal(activeProduct.id);
+  });
+
   const isObsTab = isObsOverlayPage();
 
   const chkLoopAllProducts = document.getElementById('chk-loop-all-products');
@@ -2064,6 +2260,7 @@ function bindEvents() {
     chkLoopAllProducts.addEventListener('change', (e) => {
       const isChecked = e.target.checked;
       localStorage.setItem('dincox_loop_all_products', isChecked ? 'true' : 'false');
+      scheduleVieNeuOpening?.();
       studioSyncChannel?.postMessage({ type: 'TOGGLE_SETTING', key: 'loopAllProducts', value: isChecked });
     });
   }
@@ -2261,6 +2458,7 @@ function bindEvents() {
       canvasRenderer.setSpeechState(e.target.value, currentScriptStages[activeStageIdx].stage);
       // Auto-save script changes to localStorage immediately
       saveProductScript(activeProduct.id, currentScriptStages);
+      scheduleVieNeuOpening?.(1400);
       studioSyncChannel?.postMessage({ 
         type: 'UPDATE_SCRIPT_TEXT', 
         productId: activeProduct.id, 
@@ -2377,6 +2575,7 @@ function bindEvents() {
   if (nativeVoiceSelect) {
     nativeVoiceSelect.addEventListener('change', (e) => {
       const val = e.target.value;
+      if (speechEngine.vieNeuVoice) selectVieNeu('');
       speechEngine.setPreferredVoice(val);
       if (studioSyncChannel) {
         studioSyncChannel.postMessage({ type: 'SET_VOICE', voice: val });
@@ -2389,6 +2588,12 @@ function bindEvents() {
   });
 
   document.getElementById('btn-preview-speech')?.addEventListener('click', async () => {
+    if (speechEngine.vieNeuVoice) {
+      if (isSequencePlaying) playScriptSequence();
+      presenterEngine.stopLipSyncClip(false);
+      playProductNarration(false);
+      return;
+    }
     const text = document.getElementById('script-text-input')?.value || '';
     const apiKey = document.getElementById('elevenlabs-api-key')?.value?.trim();
     const isEnabled = document.getElementById('chk-use-elevenlabs')?.checked;
@@ -2406,7 +2611,7 @@ function bindEvents() {
       if (playedLipSync) return;
     }
 
-    if (!apiKey && isEnabled) {
+    if (!speechEngine.vieNeuVoice && !apiKey && isEnabled) {
       alert("⚠️ Lưu ý: Bạn chưa nhập API Key ElevenLabs!\n\nHệ thống sẽ tạm thời đọc thử bằng Giọng Mặc Định của Trình Duyệt. Để sử dụng giọng nữ siêu thực của ElevenLabs, vui lòng mở khung 'Giọng Đọc Siêu Thực ElevenLabs' bên dưới và dán API Key của bạn vào nhé.");
     }
 
@@ -2418,6 +2623,10 @@ function bindEvents() {
   });
 
   document.getElementById('btn-stop-speech')?.addEventListener('click', () => {
+    if (speechEngine.vieNeuVoice && isSequencePlaying) {
+      playScriptSequence();
+      return;
+    }
     speechEngine.stop();
     presenterEngine.stopLipSyncClip(false);
     studioSyncChannel?.postMessage({ type: 'STOP_LIPSYNC_STAGE' });
@@ -2471,6 +2680,7 @@ function bindEvents() {
     chkUseLipSync.checked = lipSyncClient.useLipSyncVideo;
     chkUseLipSync.addEventListener('change', (e) => {
       const enabled = e.target.checked;
+      if (enabled && speechEngine.vieNeuVoice) selectVieNeu('');
       lipSyncClient.setUseLipSyncFlag(enabled);
       studioSyncChannel?.postMessage({ type: 'TOGGLE_SETTING', key: 'useLipSyncVideo', value: enabled });
     });
@@ -2522,7 +2732,7 @@ function bindEvents() {
     }
   });
 
-  document.getElementById('btn-play-full-sequence')?.addEventListener('click', playScriptSequence);
+  document.getElementById('btn-play-full-sequence')?.addEventListener('click', () => playScriptSequence());
   document.getElementById('btn-start-record')?.addEventListener('click', toggleVideoRecording);
 
   document.getElementById('btn-download-video')?.addEventListener('click', () => {
@@ -2985,7 +3195,7 @@ function bindEvents() {
   }
 
   if (btnStartRtmp && btnStopRtmp) {
-    btnStartRtmp.addEventListener('click', () => {
+    btnStartRtmp.addEventListener('click', async () => {
       const url = document.getElementById('rtmp-url-input').value;
       const key = keyInput.value.trim();
 
@@ -2994,6 +3204,7 @@ function bindEvents() {
         return;
       }
 
+      if (speechEngine.vieNeuVoice && !isSequencePlaying && !await prepareVoiceBeforeStart()) return;
       // Save key for future sessions
       localStorage.setItem('dincox_shopee_stream_key', key);
 
@@ -3020,7 +3231,7 @@ function bindEvents() {
       });
 
       if (success && !isSequencePlaying) {
-        playScriptSequence();
+        playScriptSequence(true, true);
       } else if (!success) {
         canvasRenderer.forceCanvasBlit = canvasRenderer.performanceMode === 'standard';
       }
@@ -3376,7 +3587,7 @@ pause
       } else {
         statusEl.className = 'elevenlabs-status-badge status-idle';
         statusEl.style.color = '#9ca3af';
-        statusEl.innerHTML = `⚪ Đang tắt ElevenLabs (Sử dụng giọng mặc định trình duyệt WebSpeech)`;
+        statusEl.innerHTML = `⚪ ElevenLabs đang tắt`;
       }
     }
   };
@@ -3397,7 +3608,146 @@ pause
     }
   };
 
-  // Initial Sync
+  const connect = document.getElementById('vieneu-connect');
+  const picker = document.getElementById('vieneu-voice');
+  const status = document.getElementById('vieneu-status');
+  const playbackState = document.getElementById('vieneu-playback-state');
+  const voiceKey = 'dincox_vieneu_voice';
+  const mode = document.getElementById('vieneu-mode');
+  mode.value = localStorage.getItem('dincox_vieneu_mode') === 'all' ? 'all' : 'fast';
+  mode.addEventListener('change', () => {
+    localStorage.setItem('dincox_vieneu_mode', mode.value);
+    cancelUpcoming();
+    warmOpening();
+  });
+  function report(message, error = false) {
+    status.textContent = message;
+    status.classList.toggle('error', error);
+    playbackState.hidden = !speechEngine.vieNeuVoice;
+    playbackState.textContent = message;
+    playbackState.classList.toggle('error', error);
+  }
+  let warmTimer;
+  let warmId = 0;
+  scheduleVieNeuOpening = (delay = 450) => {
+    clearTimeout(warmTimer);
+    if (!speechEngine.vieNeuVoice || isSequencePlaying || isObsTab || mode.value !== 'fast') return;
+    warmTimer = setTimeout(() => {
+      if (document.getElementById('auth-lock-overlay')?.classList.contains('hidden')) warmOpening();
+    }, delay);
+  };
+  async function warmOpening() {
+    clearTimeout(warmTimer);
+    const voice = speechEngine.vieNeuVoice;
+    if (!voice || mode.value !== 'fast' || isSequencePlaying || speechEngine.isSpeaking || isObsTab || voicePreparation) return;
+    const first = productNarrations().next().value;
+    if (!first) return;
+    const id = ++warmId;
+    report('Đang chuẩn bị lời đọc · ' + first.name);
+    const clip = await prefetchClips([first.text], voice);
+    if (id !== warmId || voice !== speechEngine.vieNeuVoice || mode.value !== 'fast' || isSequencePlaying || speechEngine.isSpeaking || voicePreparation) return;
+    report(clip ? 'Sẵn sàng phát · ' + first.name : 'Chưa tạo được lời đọc. Bấm phát để thử lại.', !clip);
+  }
+  function selectVieNeu(voice) {
+    if (voice !== speechEngine.vieNeuVoice) cancelUpcoming();
+    speechEngine.vieNeuVoice = voice;
+    picker.value = voice;
+    if (!isObsTab) localStorage.setItem(voiceKey, voice);
+    if (voice && chkUseElevenLabs.checked) {
+      chkUseElevenLabs.checked = false;
+      updateElevenLabsSettings();
+    }
+    report(voice ? 'Đang dùng VieNeu · ' + voice : 'Đã tắt VieNeu');
+  }
+  async function connectVieNeu(restore = false) {
+    connect.disabled = picker.disabled = chkUseElevenLabs.disabled = true;
+    report('Đang kết nối…');
+    try {
+      const voices = await getVieNeuVoices();
+      picker.length = 1;
+      for (const [id, label] of voices) picker.add(new Option(label, id));
+      const saved = localStorage.getItem(voiceKey);
+      if (restore && !saved) return;
+      selectVieNeu(voices.find(([id]) => id === saved)?.[0]
+        || voices.find(([id]) => id === 'Mai Anh')?.[0] || voices[0][0]);
+      report('Đã kết nối · ' + voices.length + ' giọng · 48 kHz');
+      connect.textContent = 'Kết nối lại';
+      if (restore) scheduleVieNeuOpening();
+      else warmOpening();
+    } catch {
+      report('Chưa kết nối được. Kiểm tra máy chủ 127.0.0.1:8765 và quyền truy cập mạng cục bộ.', true);
+    } finally {
+      connect.disabled = picker.disabled = chkUseElevenLabs.disabled = false;
+    }
+  }
+  speechEngine.playVieNeu = async options => {
+    let started = false;
+    const stopped = () => report('Đã dừng VieNeu');
+    options.signal.addEventListener('abort', stopped, { once: true });
+    const fast = mode.value === 'fast';
+    ++warmId;
+    clearTimeout(warmTimer);
+    const waitingSince = performance.now();
+    const waiting = setInterval(() => {
+      if (!started && !options.signal.aborted) {
+        const seconds = Math.floor((performance.now() - waitingSince) / 1000);
+        report('Đang chờ VieNeu tạo lời đọc · ' + seconds + ' giây');
+      }
+    }, 1000);
+    report('Đang chuẩn bị lời đọc · ' + options.voice);
+    try {
+      videoExporter.initAudioContext();
+      await playVieNeu({
+        ...options, context: videoExporter.audioContext, mix: videoExporter.masterMixGain,
+        onState(state) {
+          if (state === 'paused') {
+            report('Âm thanh tạm ngưng. Nhấn vào trang để tiếp tục từ vị trí đang đọc.', true);
+          } else {
+            report('Đang phát · ' + options.voice);
+          }
+        },
+        onBuffered() {
+          if (isSequencePlaying && fast && mode.value === 'fast' && options.voice === speechEngine.vieNeuVoice) {
+            try { prefetchClips(upcomingVoiceTexts(), options.voice); }
+            catch (error) { console.warn('VieNeu prefetch failed', error); }
+          }
+        },
+        onStart() {
+          started = true;
+          clearInterval(waiting);
+          report('Đang phát · ' + options.voice);
+          options.onStart();
+        }
+      });
+      if (!options.signal.aborted) report('Đã đọc xong · ' + options.voice);
+    } catch (error) {
+      if (!options.signal.aborted) {
+        const reason = 'VieNeu bận hoặc mất kết nối.';
+        report(started ? 'VieNeu bị gián đoạn.' : reason + ' Dùng giọng trình duyệt, có thể thiếu tiếng khi ghi hình.', true);
+      }
+      throw error;
+    } finally {
+      clearInterval(waiting);
+      options.signal.removeEventListener('abort', stopped);
+    }
+  };
+  picker.addEventListener('change', () => {
+    selectVieNeu(picker.value);
+    warmOpening();
+  });
+  connect.addEventListener('click', () => connectVieNeu());
+  chkUseElevenLabs.addEventListener('change', () => {
+    if (chkUseElevenLabs.checked && speechEngine.vieNeuVoice) selectVieNeu('');
+  });
+  window.addEventListener('storage', event => {
+    if (isObsTab && event.key === 'dincox_vieneu_mode') mode.value = event.newValue;
+    if (isObsTab && event.key === voiceKey) speechEngine.vieNeuVoice = event.newValue;
+  });
+  speechEngine.vieNeuVoice = localStorage.getItem(voiceKey) || '';
+  if (speechEngine.vieNeuVoice) {
+    picker.add(new Option(speechEngine.vieNeuVoice, speechEngine.vieNeuVoice, true, true));
+    connectVieNeu(true);
+  }
   updateElevenLabsSettings();
 
   if (toggleElevenLabsBtn && elevenLabsForm) {
@@ -4064,6 +4414,7 @@ function initObsSideRemote() {
 
   // Bind Global Keyboard Shortcuts (Space, Arrows, 0-9, F1-F4, H)
   window.addEventListener('keydown', (e) => {
+    if (document.getElementById('vieneu-preparation').open) return;
     const activeEl = document.activeElement;
     if (activeEl && (activeEl.tagName === 'INPUT' || activeEl.tagName === 'TEXTAREA' || activeEl.isContentEditable)) {
       return;

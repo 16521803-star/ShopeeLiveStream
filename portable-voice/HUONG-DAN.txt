@@ -1,0 +1,25 @@
+VIENEU TURBO  |  Windows 10/11 x64  |  CPU  |  48 kHz
+
+1. Chọn Extract All / Giải nén tất cả. Nên dùng đường dẫn ngắn, ví dụ D:\VieNeu.
+2. Nhấp đúp START-VieNeu.cmd và chờ dòng “VieNeu san sang”. Giữ cửa sổ này mở.
+3. Trên cùng máy, mở ShopeeLiveStream hoặc AoiConceptStudio. Bấm Kết nối VieNeu.
+   Nếu trình duyệt hỏi quyền truy cập mạng cục bộ, cho phép trang Studio.
+4. Để dừng máy chủ, nhấn Ctrl+C trong cửa sổ lệnh.
+
+Kiểm tra máy chủ bằng http://127.0.0.1:8765/voices trong trình duyệt.
+Nếu cổng 8765 đã được sử dụng, kiểm tra máy chủ cũ trước khi mở thêm.
+Nếu thiếu DLL, cài Microsoft Visual C++ Redistributable x64 từ Microsoft
+https://aka.ms/vs/17/release/vc_redist.x64.exe rồi chạy lại.
+Không tách riêng file CMD ra khỏi thư mục. Để chuyển máy, gửi nguyên tệp ZIP.
+
+Gói này chỉ chạy máy chủ giọng đọc trên máy hiện tại. Mô hình chạy ngoại tuyến.
+Không chứa website, tài khoản, kịch bản, video hoặc khóa phát live.
+Máy yếu có thể cần chờ tạo âm thanh. Mỗi máy cần chạy bản riêng.
+
+VieNeu-TTS v3 Turbo, Phạm Nguyễn Ngọc Bảo
+https://huggingface.co/pnnbao-ump/VieNeu-TTS-v3-Turbo
+MOSS Audio Tokenizer Nano ONNX, OpenMOSS Team
+https://huggingface.co/OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano-ONNX
+Giấy phép mô hình Apache 2.0 nằm trong models/LICENSE.
+Python 3.12.10 nhúng x64 từ python.org. Giấy phép trong runtime/LICENSE.txt.
+Thư viện kèm theo và thông tin giấy phép nằm trong runtime/lib.

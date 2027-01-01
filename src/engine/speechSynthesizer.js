@@ -1,9 +1,9 @@
 // Clean Vietnamese Speech Synthesizer Engine with ElevenLabs AI Voice & Persistent IndexedDB Audio Cache
 
 class AudioIndexedDB {
-  constructor() {
-    this.dbName = 'dincox_audio_cache_db';
-    this.storeName = 'elevenlabs_audio_blobs';
+  constructor(dbName = 'dincox_audio_cache_db', storeName = 'elevenlabs_audio_blobs') {
+    this.dbName = dbName;
+    this.storeName = storeName;
     this.db = null;
   }
 
@@ -48,7 +48,7 @@ class AudioIndexedDB {
         const store = tx.objectStore(this.storeName);
         store.put(blob, key);
         tx.oncomplete = () => resolve(true);
-        tx.onerror = () => resolve(false);
+        tx.onabort = tx.onerror = () => resolve(false);
       });
     } catch (e) {
       return false;
@@ -110,6 +110,7 @@ class AudioIndexedDB {
 }
 
 export const audioCacheDB = new AudioIndexedDB();
+export const vieNeuCacheDB = new AudioIndexedDB('dincox_vieneu_v3turbo', 'pcm48');
 
 export class SpeechEngine {
   constructor() {
@@ -329,6 +330,33 @@ export class SpeechEngine {
     const { pitch = 1.0, rate = 1.0, gender = 'female', onLipSync, onEnd } = options;
     this.onLipSyncCallback = onLipSync;
     this.onEndCallback = onEnd;
+
+    if (this.vieNeuVoice) {
+      const controller = this.vieNeuController = new AbortController();
+      const animate = () => {
+        if (controller.signal.aborted) return;
+        this.simulatedVolume = 0.15 + Math.random() * 0.75;
+        this.onLipSyncCallback?.(this.simulatedVolume);
+        this.speechAnimFrame = requestAnimationFrame(animate);
+      };
+      let started = false;
+      try {
+        await this.playVieNeu({
+          text: text.trim(), voice: this.vieNeuVoice, rate, signal: controller.signal,
+          onProgress: options.onVieNeuProgress,
+          onStart: () => { started = true; animate(); }
+        });
+      } catch (error) {
+        if (controller.signal.aborted) return;
+        console.warn('VieNeu playback failed', error);
+        controller.abort();
+        if (!started) this.speakNative(text, pitch, rate, gender, currentSpeechId);
+        else { this.stop(); onEnd?.(); }
+        return;
+      }
+      if (!controller.signal.aborted) { this.stop(); onEnd?.(); }
+      return;
+    }
 
     // Option 1: ElevenLabs AI Voice
     if (this.elevenLabsConfig.enabled && this.elevenLabsConfig.apiKey) {
@@ -604,6 +632,8 @@ export class SpeechEngine {
   }
 
   stop() {
+    this.vieNeuController?.abort();
+    this.vieNeuController = null;
     this.speechCounter++; // Invalidate any pending async speech attempts
     this.isSpeaking = false;
     this.simulatedVolume = 0;

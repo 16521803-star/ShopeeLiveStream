@@ -152,6 +152,38 @@ body {
 }
 
 /* Product Selector Grid */
+#catalog-list {
+  border: 1px solid var(--border-color);
+  border-radius: 10px;
+  background: var(--bg-card);
+}
+#catalog-list summary, #catalog-current:not([hidden]) {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px;
+  font-size: 12px;
+}
+#catalog-list summary {
+  cursor: pointer;
+  font-weight: 600;
+  list-style: none;
+}
+#catalog-list summary::-webkit-details-marker { display: none; }
+#catalog-list summary svg { width: 16px; height: 16px; flex: none; }
+#catalog-list[open] summary svg { transform: rotate(90deg); }
+#catalog-list summary span[class] { margin-left: auto; color: var(--primary); white-space: nowrap; }
+#catalog-list:not([open]) .catalog-collapse,
+#catalog-list[open] .catalog-expand,
+#catalog-list[open] + #catalog-current:not([hidden]) { display: none; }
+#catalog-current-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#catalog-list .product-selector-grid {
+  max-height: min(44vh, 380px);
+  overflow-y: auto;
+  padding: 0 6px 6px;
+}
+#catalog-list .product-item-card { flex-shrink: 0; }
+
 .product-selector-grid {
   display: flex;
   flex-direction: column;
@@ -1956,3 +1988,42 @@ body:not(.eco-mode):not(.audio-only-mode) .native-stream-video {
 
 
 
+.vieneu-box {
+  display: grid;
+  gap: 8px;
+  padding: 10px;
+  margin-top: 8px;
+  background: rgba(15, 23, 42, .7);
+  border: 1px solid rgba(229, 169, 60, .25);
+  border-radius: 8px;
+  color: var(--primary);
+  font-size: 12px;
+}
+.vieneu-box > div { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px; }
+.vieneu-box select { min-width: 0; width: 100%; background: #0f172a; }
+.vieneu-box small { color: #b8c5d9; font-size: 11px; line-height: 1.45; }
+#vieneu-status { color: #5eead4; }
+#vieneu-status:empty { display: none; }
+#vieneu-status.error { color: #fbbf24; }
+
+#vieneu-preparation {
+  margin: auto;
+  width: min(440px, 92vw);
+  padding: 24px;
+  color: #f1f5f9;
+  background: #101c2d;
+  border: 1px solid #344760;
+  border-radius: 16px;
+  box-shadow: 0 20px 70px #0008;
+  overflow-wrap: anywhere;
+}
+#vieneu-preparation::backdrop { background: rgba(3, 9, 19, .8); }
+#vieneu-preparation h2 { font-size: 19px; }
+#vieneu-preparation p { margin: 12px 0; font-size: 13px; line-height: 1.5; color: #ccd6e4; }
+#vieneu-preparation strong { color: #5eead4; font-size: 14px; }
+#vieneu-progress { display: block; width: 100%; height: 14px; margin: 18px 0 8px; accent-color: #10b981; }
+#vieneu-preparation #vieneu-hint { color: #99abc2; }
+#vieneu-preparation #vieneu-hint.error { color: #fbbf24; }
+
+#vieneu-playback-state { margin-top: 6px; font-size: 12px; color: #5eead4; text-align: center; }
+#vieneu-playback-state.error { color: #fbbf24; }
