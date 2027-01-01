@@ -1,5 +1,5 @@
 // A suspended AudioContext freezes currentTime. Never skip speech based on wall time.
-export function playVoiceBuffer({ context, buffer, rate, mix, signal, onStart, onProgress, onBuffered, onState }) {
+export function playVoiceBuffer({ context, buffer, rate, startAt = 0, mix, signal, onStart, onProgress, onBuffered, onState }) {
   signal.throwIfAborted();
   return new Promise((resolve, reject) => {
     let source, timer, start, offset = 0, restarts = 0;
@@ -60,7 +60,7 @@ export function playVoiceBuffer({ context, buffer, rate, mix, signal, onStart, o
         onState?.(paused ? 'paused' : 'playing');
       }
       if (paused && now - lastResume >= 1500) unlock();
-      if (!paused) onProgress?.(elapsed, buffer.duration);
+      if (!paused && context.currentTime >= start) onProgress?.(elapsed, buffer.duration);
     }
 
     function startSource() {
@@ -69,7 +69,7 @@ export function playVoiceBuffer({ context, buffer, rate, mix, signal, onStart, o
       source.playbackRate.value = rate;
       source.connect(context.destination);
       source.connect(mix);
-      start = context.currentTime;
+      start = Math.max(context.currentTime, startAt);
       source.onended = () => {
         if (done) return;
         const elapsed = position();

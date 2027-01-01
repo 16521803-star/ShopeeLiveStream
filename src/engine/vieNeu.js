@@ -44,6 +44,10 @@ const cache = new Map();
 const limit = 32 * 1024 * 1024;
 let cachedBytes = 0;
 
+export async function hasSavedClip(text, voice) {
+  return Boolean(await savedClip(clipKey(voice, text)));
+}
+
 async function savedClip(key) {
   if (playlist.has(key)) return playlist.get(key);
   const hit = cache.get(key);
@@ -70,7 +74,7 @@ function* requestTexts(text) {
   if (text) yield text;
 }
 
-async function requestPCM(text, voice, signal) {
+async function requestPCM(text, voice, signal, stream) {
   const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(300000)]);
   let response;
   for (let attempt = 0; attempt < 11; attempt++) {
@@ -85,17 +89,26 @@ async function requestPCM(text, voice, signal) {
   if (!response.ok || !response.headers.get('content-type')?.startsWith('application/octet-stream')) {
     throw Error('VieNeu HTTP ' + response.status);
   }
-  const pcm = await response.blob();
+  const reader = response.body.getReader();
+  const chunks = [];
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    signal.throwIfAborted();
+    chunks.push(value);
+    stream?.append(value);
+  }
+  const pcm = new Blob(chunks);
   signal.throwIfAborted();
   if (!pcm.size || pcm.size % 2) throw Error('Invalid PCM');
   return pcm;
 }
 
-async function generateClip(text, voice, signal) {
+async function generateClip(text, voice, signal, stream) {
   const key = clipKey(voice, text);
   const chunks = [];
   for (const part of requestTexts(text)) {
-    chunks.push(await requestPCM(part, voice, signal));
+    chunks.push(await requestPCM(part, voice, signal, stream));
   }
   const pcm = new Blob(chunks);
   if (!pcm.size) throw Error('Empty PCM');
@@ -134,14 +147,15 @@ export function prefetchClips(texts, voice) {
     if (upcoming.has(key) || !text) continue;
     const controller = new AbortController();
     const { signal } = controller;
+    const stream = createStream();
     const ready = tail.then(async () => {
       signal.throwIfAborted();
       const clip = await savedClip(key);
       signal.throwIfAborted();
-      return clip || generateClip(text, voice, signal);
+      return clip || generateClip(text, voice, signal, stream);
     }).catch(() => null);
-    tail = ready.then(() => {});
-    upcoming.set(key, { controller, ready });
+    tail = ready.then(() => stream.clear());
+    upcoming.set(key, { controller, ready, stream });
   }
   return upcoming.get(wanted.keys().next().value)?.ready;
 }
@@ -163,24 +177,106 @@ async function takeClip(key, signal) {
   }
 }
 
-export async function playVieNeu(options) {
-  const { text, voice, context, signal } = options;
-  // Do not block fetching the clip on an autoplay permission promise.
-  if (context.state !== 'running') context.resume().catch(() => {});
-  signal.throwIfAborted();
-  let clip = await takeClip(clipKey(voice, text), signal);
-  signal.throwIfAborted();
-  if (!clip) clip = await generateClip(text, voice, signal);
-  signal.throwIfAborted();
+// Retain the prefix of an in-flight background job until playback attaches.
+function createStream() {
+  let listener;
+  const prefix = [];
+  return {
+    append(bytes) {
+      if (listener) listener(bytes);
+      else prefix.push(bytes);
+    },
+    subscribe(fn) {
+      listener = fn;
+      for (const bytes of prefix) fn(bytes);
+      prefix.length = 0;
+    },
+    clear() {
+      prefix.length = 0;
+      listener = null;
+    }
+  };
+}
 
-  // The server may deliver PCM slower than real time. Schedule one complete
-  // product on the audio clock, independent of packet timing and UI updates.
-  const pcm = await clip.arrayBuffer();
-  signal.throwIfAborted();
+function decodePCM(context, pcm) {
   const buffer = context.createBuffer(1, pcm.byteLength / 2, 48000);
   const samples = buffer.getChannelData(0);
   const view = new DataView(pcm);
   for (let i = 0; i < samples.length; i++) samples[i] = view.getInt16(i * 2, true) / 32768;
+  return buffer;
+}
 
-  await playVoiceBuffer({ ...options, buffer });
+// Only release complete phrases. Network packets can split both words and samples.
+function phraseReader(emit) {
+  let data = new Uint8Array(96000 * 6);
+  let used = 0;
+  let scanned = 0;
+  let quiet = 0;
+  let minimum = 96000 * 4;
+  return bytes => {
+    if (used + bytes.length > data.length) {
+      const larger = new Uint8Array(Math.max(data.length * 2, used + bytes.length));
+      larger.set(data);
+      data = larger;
+    }
+    data.set(bytes, used);
+    used += bytes.length;
+    const view = new DataView(data.buffer);
+    // 10 ms frames, 48 kHz signed PCM16. Build an initial reserve, then schedule at short pauses.
+    while (scanned + 960 <= used) {
+      let energy = 0;
+      for (let i = scanned; i < scanned + 960; i += 2) energy += view.getInt16(i, true) ** 2;
+      scanned += 960;
+      quiet = energy < 480 * 100 ** 2 ? quiet + 1 : 0;
+      if (quiet >= 10 && scanned >= minimum) {
+        minimum = 96000;
+        emit(data.buffer.slice(0, scanned));
+        data.copyWithin(0, scanned, used);
+        used -= scanned;
+        scanned = 0;
+      }
+    }
+  };
+}
+
+export async function playVieNeu(options) {
+  const { text, voice, context, signal, fast, onBuffered, onProgress } = options;
+  if (context.state !== 'running') context.resume().catch(() => {});
+  signal.throwIfAborted();
+  const key = clipKey(voice, text);
+  const stream = upcoming.get(key)?.stream || createStream();
+  let sent = 0;
+  let total = 0;
+  let nextStart = 0;
+  const playback = [];
+  let failure;
+  function enqueue(pcm) {
+    const offset = sent / 96000;
+    sent += pcm.byteLength;
+    signal.throwIfAborted();
+    const buffer = decodePCM(context, pcm);
+    const startAt = Math.max(context.currentTime, nextStart);
+    nextStart = startAt + buffer.duration / options.rate;
+    playback.push(playVoiceBuffer({
+      ...options, buffer, startAt, onBuffered: undefined,
+      onStart: () => { if (!offset) options.onStart(); },
+      onProgress: onProgress && (elapsed => onProgress(offset + elapsed, total))
+    }).catch(error => { failure ??= error; }));
+  }
+  if (fast) stream.subscribe(phraseReader(enqueue));
+  try {
+    let clip = await takeClip(key, signal);
+    signal.throwIfAborted();
+    if (!clip && !sent) clip = await generateClip(text, voice, signal, fast ? stream : null);
+    if (!clip) throw Error('Incomplete VieNeu response');
+    signal.throwIfAborted();
+    total = clip.size / 96000;
+    if (clip.size > sent) enqueue(await clip.slice(sent).arrayBuffer());
+    signal.throwIfAborted();
+    onBuffered?.();
+  } finally {
+    stream.clear();
+    await Promise.all(playback);
+  }
+  if (failure) throw failure;
 }

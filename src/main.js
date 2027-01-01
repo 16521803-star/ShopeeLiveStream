@@ -25,7 +25,7 @@ import {
   setStudioBrandName,
   setStudioPlatformMode
 } from './data/dincoxCatalog.js';
-import { getVieNeuVoices, playVieNeu, prepareClips, prefetchClips, cancelUpcoming } from './engine/vieNeu.js';
+import { getVieNeuVoices, playVieNeu, prepareClips, prefetchClips, cancelUpcoming, hasSavedClip } from './engine/vieNeu.js';
 import { speechEngine, audioCacheDB } from './engine/speechSynthesizer.js';
 import { AIPresenterEngine } from './engine/aiPresenterEngine.js';
 import { ShopeeCanvasRenderer } from './engine/canvasRenderer.js';
@@ -3651,10 +3651,10 @@ pause
     const first = productNarrations().next().value;
     if (!first) return;
     const id = ++warmId;
-    report('Đang chuẩn bị lời đọc · ' + first.name);
-    const clip = await prefetchClips([first.text, ...upcomingVoiceTexts()], voice);
+    // Idle tabs must not occupy the single synthesis slot.
+    const clip = await hasSavedClip(first.text, voice);
     if (id !== warmId || voice !== speechEngine.vieNeuVoice || mode.value !== 'fast' || isSequencePlaying || speechEngine.isSpeaking || voicePreparation) return;
-    report(clip ? 'Sẵn sàng phát · ' + first.name : 'Chưa tạo được lời đọc. Bấm phát để thử lại.', !clip);
+    report(clip ? 'Sẵn sàng phát · ' + first.name : 'Bấm Phát để tạo lời đọc · ' + voice);
   }
   function selectVieNeu(voice) {
     const previousVoice = speechEngine.vieNeuVoice;
@@ -3717,7 +3717,7 @@ pause
     try {
       videoExporter.initAudioContext();
       await playVieNeu({
-        ...options, context: videoExporter.audioContext, mix: videoExporter.masterMixGain,
+        ...options, fast, context: videoExporter.audioContext, mix: videoExporter.masterMixGain,
         onState(state) {
           if (state === 'paused') {
             report('Âm thanh tạm ngưng. Nhấn vào trang để tiếp tục từ vị trí đang đọc.', true);
