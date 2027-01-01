@@ -2000,6 +2000,10 @@ body:not(.eco-mode):not(.audio-only-mode) .native-stream-video {
   font-size: 12px;
 }
 .vieneu-box > div { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px; }
+.vieneu-actions .btn { flex: 1 1 auto; padding: 7px 8px; gap: 5px; text-decoration: none; }
+.vieneu-actions svg { width: 14px; height: 14px; }
+.vieneu-actions #vieneu-connect { color: var(--primary); border: 1px solid currentColor; background: transparent; }
+.vieneu-actions #vieneu-connect:hover { background: rgba(229, 169, 60, .1); }
 .vieneu-box select { min-width: 0; width: 100%; background: #0f172a; }
 .vieneu-box small { color: #b8c5d9; font-size: 11px; line-height: 1.45; }
 #vieneu-status { color: #5eead4; }

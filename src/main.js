@@ -3644,7 +3644,7 @@ pause
     if (!first) return;
     const id = ++warmId;
     report('Đang chuẩn bị lời đọc · ' + first.name);
-    const clip = await prefetchClips([first.text], voice);
+    const clip = await prefetchClips([first.text, ...upcomingVoiceTexts()], voice);
     if (id !== warmId || voice !== speechEngine.vieNeuVoice || mode.value !== 'fast' || isSequencePlaying || speechEngine.isSpeaking || voicePreparation) return;
     report(clip ? 'Sẵn sàng phát · ' + first.name : 'Chưa tạo được lời đọc. Bấm phát để thử lại.', !clip);
   }
@@ -4148,6 +4148,7 @@ function initAuthGate() {
       }
 
       authOverlay.classList.add('hidden');
+      scheduleVieNeuOpening?.();
       if (authErrorMsg) authErrorMsg.classList.add('hidden');
       refreshAdminOnlyControls();
     } else {
