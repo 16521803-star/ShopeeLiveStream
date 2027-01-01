@@ -3613,6 +3613,14 @@ pause
   const status = document.getElementById('vieneu-status');
   const playbackState = document.getElementById('vieneu-playback-state');
   const voiceKey = 'dincox_vieneu_voice';
+  const lastVoiceKey = 'dincox_vieneu_last_voice';
+  const savedVieNeuVoice = () => localStorage.getItem(lastVoiceKey) || localStorage.getItem(voiceKey) || '';
+  function showSavedVieNeuVoice() {
+    const voice = savedVieNeuVoice();
+    if (voice && !Array.from(picker.options).some(option => option.value === voice)) {
+      picker.add(new Option('Dùng giọng VieNeu đã lưu · ' + voice, voice));
+    }
+  }
   const mode = document.getElementById('vieneu-mode');
   mode.value = localStorage.getItem('dincox_vieneu_mode') === 'all' ? 'all' : 'fast';
   mode.addEventListener('change', () => {
@@ -3649,10 +3657,16 @@ pause
     report(clip ? 'Sẵn sàng phát · ' + first.name : 'Chưa tạo được lời đọc. Bấm phát để thử lại.', !clip);
   }
   function selectVieNeu(voice) {
-    if (voice !== speechEngine.vieNeuVoice) cancelUpcoming();
+    const previousVoice = speechEngine.vieNeuVoice;
+    if (voice !== previousVoice) cancelUpcoming();
+    if (!isObsTab) {
+      const lastVoice = voice || previousVoice;
+      if (lastVoice) localStorage.setItem(lastVoiceKey, lastVoice);
+      localStorage.setItem(voiceKey, voice);
+    }
     speechEngine.vieNeuVoice = voice;
+    showSavedVieNeuVoice();
     picker.value = voice;
-    if (!isObsTab) localStorage.setItem(voiceKey, voice);
     if (voice && chkUseElevenLabs.checked) {
       chkUseElevenLabs.checked = false;
       updateElevenLabsSettings();
@@ -3666,14 +3680,19 @@ pause
       const voices = await getVieNeuVoices();
       picker.length = 1;
       for (const [id, label] of voices) picker.add(new Option(label, id));
-      const saved = localStorage.getItem(voiceKey);
-      if (restore && !saved) return;
+      showSavedVieNeuVoice();
+      const activeVoice = speechEngine.vieNeuVoice;
+      if (restore) {
+        picker.value = activeVoice;
+        if (activeVoice) scheduleVieNeuOpening();
+        return;
+      }
+      const saved = activeVoice || savedVieNeuVoice();
       selectVieNeu(voices.find(([id]) => id === saved)?.[0]
         || voices.find(([id]) => id === 'Mai Anh')?.[0] || voices[0][0]);
       report('Đã kết nối · ' + voices.length + ' giọng · 48 kHz');
       connect.textContent = 'Kết nối lại';
-      if (restore) scheduleVieNeuOpening();
-      else warmOpening();
+      warmOpening();
     } catch {
       report('Chưa kết nối được. Kiểm tra máy chủ 127.0.0.1:8765 và quyền truy cập mạng cục bộ.', true);
     } finally {
@@ -3745,8 +3764,11 @@ pause
   });
   speechEngine.vieNeuVoice = localStorage.getItem(voiceKey) || '';
   if (speechEngine.vieNeuVoice) {
-    picker.add(new Option(speechEngine.vieNeuVoice, speechEngine.vieNeuVoice, true, true));
+    showSavedVieNeuVoice();
+    picker.value = speechEngine.vieNeuVoice;
     connectVieNeu(true);
+  } else {
+    showSavedVieNeuVoice();
   }
   updateElevenLabsSettings();
 

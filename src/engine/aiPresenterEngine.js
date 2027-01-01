@@ -300,6 +300,7 @@ export class AIPresenterEngine {
     this.isVideoLoaded = false;
     this.useRealVideo = true;
     this.currentVideoSrc = originalSrc;
+    this.loopFrame = null;
 
     // Zero-Copy Native Hardware Pipeline:
     // When nativeVideoEl is attached, bind directly to DOM element for hardware decoding
@@ -377,6 +378,38 @@ export class AIPresenterEngine {
     }
   }
 
+  // Native looping briefly seeks back to zero. Keep a video-only frame
+  // across that boundary so the overlay can continue animating independently.
+  drawLoopBoundary(video, ctx, x, y, width, height, nativeLayer) {
+    const { duration, currentTime, videoWidth, videoHeight } = video;
+    if (!video.loop || !Number.isFinite(duration) || duration <= 0) return false;
+    const remaining = duration - currentTime;
+    const tail = Math.min(0.35, duration * 0.3);
+    const guard = Math.min(0.075, duration * 0.08);
+    const ready = !video.seeking && video.readyState >= 2 && videoWidth && videoHeight;
+    if (ready && remaining <= tail && remaining > guard) {
+      const frame = this.loopFrame ??= document.createElement('canvas');
+      const scale = Math.min(1, width / videoWidth, height / videoHeight);
+      const w = Math.max(1, Math.round(videoWidth * scale));
+      const h = Math.max(1, Math.round(videoHeight * scale));
+      if (frame.width !== w) frame.width = w;
+      if (frame.height !== h) frame.height = h;
+      frame.getContext('2d').drawImage(video, 0, 0, w, h);
+    }
+    if (!this.loopFrame || (ready && remaining > guard && currentTime > guard)) return false;
+    const frame = this.loopFrame;
+    if (nativeLayer) {
+      // Match object-fit: cover on the native Eco video layer.
+      const scale = Math.max(width / frame.width, height / frame.height);
+      const sw = width / scale;
+      const sh = height / scale;
+      ctx.drawImage(frame, (frame.width - sw) / 2, (frame.height - sh) / 2, sw, sh, x, y, width, height);
+    } else {
+      ctx.drawImage(frame, x, y, width, height);
+    }
+    return true;
+  }
+
   render(ctx, x, y, width, height, forceBlit = false) {
     // Ultra-Low CPU Mode: Audio Only (Do not render video background or 2D avatar at all!)
     if (this.audioOnlyMode) {
@@ -400,28 +433,17 @@ export class AIPresenterEngine {
 
     // MODE B: Real MC MP4 Video Stream
     if (this.useRealVideo) {
-      // Zero-Copy CPU Optimization:
-      // In standard live view or OBS browser source, the native <video> layer displays directly
-      // behind the transparent canvas. Bypassing ctx.drawImage reduces memory bus copy by ~250MB/s and drops CPU to <2%!
-      if (this.nativeVideoEl && !forceBlit) {
-        if (this.nativeVideoEl.paused) {
-          this.nativeVideoEl.play().catch(() => {});
+      const video = this.videoEl || this.nativeVideoEl;
+      if (!video) return;
+      if (video.paused) video.play().catch(() => {});
+      const nativeLayer = this.nativeVideoEl && !forceBlit;
+      try {
+        if (this.drawLoopBoundary(video, ctx, x, y, width, height, nativeLayer)) return;
+        if (!nativeLayer && video.readyState >= 2) {
+          ctx.drawImage(video, x, y, width, height);
         }
-        return; // Skip ctx.drawImage! Transparent canvas overlay handles graphic widgets!
-      }
-
-      const activeVid = this.videoEl || this.nativeVideoEl;
-      if (activeVid && (this.isVideoLoaded || activeVid.readyState >= 2)) {
-        ctx.save();
-        try {
-          if (activeVid.paused) {
-            activeVid.play().catch(() => {});
-          }
-          ctx.drawImage(activeVid, x, y, width, height);
-        } catch (err) {
-          console.warn("Could not draw video frame:", err);
-        }
-        ctx.restore();
+      } catch (err) {
+        console.warn("Could not draw video frame:", err);
       }
       return;
     }
